@@ -6,3 +6,4 @@ report.html
 .pytest_cache/
 *.egg-info/
 attack_graph.png
+benchmarks/data/*.csv

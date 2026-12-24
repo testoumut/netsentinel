@@ -25,3 +25,22 @@ No intrusion detection system is immune to evasion. Current limitations in NetSe
 - Sliding time-window aggregation to detect coordinated multi-IP scans targeting the same destination subnet.
 - Integration with labeled public datasets (e.g., CIC-IDS2017) via the `--csv` benchmark interface.
 - Graph-based anomaly scoring using node centrality metrics on the generated attack provenance graph.
+
+---
+
+## 5. Real-World Validation: CIC-IDS2017 (DDoS)
+To move beyond synthetic traffic, we evaluated all three engines on **50,000 cleaned flows** (56.72% attack ratio) from the real-world **CIC-IDS2017** dataset (`Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv`) using `benchmarks/evaluate_cicids.py`.
+
+| Model | Precision | Recall | F1-Score | FPR | ROC-AUC |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Rule-Based (Port-Scan Heuristics)** | 0.0021 | 0.0004 | 0.0006 | 0.2180 | 0.3912 |
+| **Isolation Forest (Unsupervised)** | 0.0000 | 0.0000 | 0.0000 | 0.0502 | 0.6515 |
+| **Random Forest (Supervised)** | 1.0000 | 0.9998 | 0.9999 | 0.0000 | 1.0000 |
+
+![CIC-IDS2017 ROC Curve](benchmarks/cicids_roc_curve.png)
+![CIC-IDS2017 Confusion Matrices](benchmarks/cicids_confusion_matrix.png)
+
+### Empirical Insights
+1. **Cross-Attack Failure of Static Rules:** Heuristics tuned for TCP port scans fail completely against volumetric DDoS traffic (Recall `0.0004`) while generating a `21.8%` False Positive Rate on benign flows.
+2. **Threshold Sensitivity in Unsupervised ML:** Isolation Forest trained solely on benign flows achieved an ROC-AUC of `0.6515`, indicating partial ranking separation, but missed attacks at the default decision threshold due to unscaled flow-duration/byte features.
+3. **Supervised Performance & Overfitting Caveat:** Random Forest achieved `0.9999` F1 on in-distribution DDoS flows, demonstrating strong supervised separability while highlighting the need for cross-dataset generalization testing against unseen attack families.
