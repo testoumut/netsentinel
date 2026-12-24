@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "netsentinel"
+version = "2.0.0"
+description = "Hybrid Rule-Based, ARP/MITM, and ML Network Anomaly Detector"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "scapy",
+    "pandas",
+    "scikit-learn",
+    "rich",
+    "networkx",
+    "matplotlib",
+]
+
+[project.scripts]
+netsentinel = "netsentinel.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["netsentinel*"]
