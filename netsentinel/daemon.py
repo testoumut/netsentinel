@@ -9,12 +9,13 @@ from datetime import datetime, timezone
 from scapy.all import sniff, Ether, IP, TCP, ARP
 from rich.console import Console
 from rich.table import Table
+from netsentinel.vendor import resolve_vendor, guess_os_from_ttl
 
 console = Console()
 
 
 def resolve_hostname(ip: str) -> str:
-    """Resolve local device hostname from IP (returns Unknown if unavailable)."""
+    """Resolve local device hostname from IP."""
     try:
         host, _, _ = socket.gethostbyaddr(ip)
         return host
@@ -51,8 +52,9 @@ def print_alerts_table(alerts: list[dict]) -> None:
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
     table.add_column("Source IP")
-    table.add_column("MAC Address")
-    table.add_column("Device / Host")
+    table.add_column("MAC / Vendor")
+    table.add_column("OS (TTL)")
+    table.add_column("Host")
     table.add_column("Reasons")
 
     for alert in alerts:
@@ -63,7 +65,8 @@ def print_alerts_table(alerts: list[dict]) -> None:
             short_time,
             f"[{sev_style}]{sev}[/{sev_style}]",
             alert["source"],
-            alert["mac"],
+            f"{alert['mac']}\n[dim]{alert['vendor']}[/dim]",
+            alert["os_guess"],
             alert["hostname"],
             alert["reason"],
         )
@@ -78,12 +81,12 @@ def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[d
 
     ip_ports = defaultdict(set)
     ip_macs = {}
+    ip_ttls = {}
     syn_counts = defaultdict(int)
     fin_counts = defaultdict(int)
     xmas_counts = defaultdict(int)
 
     for pkt in packets:
-        # 1. ARP Spoofing / MITM Check
         if pkt.haslayer(ARP) and pkt[ARP].op == 2:
             src_ip = pkt[ARP].psrc
             src_mac = pkt[ARP].hwsrc
@@ -92,26 +95,28 @@ def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[d
                     "timestamp": now,
                     "source": src_ip,
                     "mac": src_mac,
+                    "vendor": resolve_vendor(src_mac),
+                    "os_guess": "N/A (Layer 2)",
                     "hostname": resolve_hostname(src_ip),
                     "severity": "CRITICAL",
                     "reason": f"ARP Spoofing / MITM: {src_ip} changed MAC {arp_table[src_ip]} -> {src_mac}",
                 })
             arp_table[src_ip] = src_mac
 
-        # 2. TCP Scan & Stealth Flag Analysis
         if pkt.haslayer(IP) and pkt.haslayer(TCP):
             src_ip = pkt[IP].src
+            ip_ttls[src_ip] = int(pkt[IP].ttl)
             if pkt.haslayer(Ether):
                 ip_macs[src_ip] = pkt[Ether].src
             dport = pkt[TCP].dport
             flags = int(pkt[TCP].flags)
             ip_ports[src_ip].add(dport)
 
-            if flags == 0x02:  # SYN
+            if flags == 0x02:
                 syn_counts[src_ip] += 1
-            elif flags == 0x01:  # FIN
+            elif flags == 0x01:
                 fin_counts[src_ip] += 1
-            elif flags == 0x29:  # FIN + PSH + URG (Xmas)
+            elif flags == 0x29:
                 xmas_counts[src_ip] += 1
 
     for src_ip, ports in ip_ports.items():
@@ -126,10 +131,13 @@ def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[d
             reasons.append(f"Stealth Xmas ({xmas_counts[src_ip]})")
 
         if reasons:
+            mac = ip_macs.get(src_ip, "Unknown")
             alerts.append({
                 "timestamp": now,
                 "source": src_ip,
-                "mac": ip_macs.get(src_ip, "Unknown"),
+                "mac": mac,
+                "vendor": resolve_vendor(mac),
+                "os_guess": guess_os_from_ttl(ip_ttls.get(src_ip)),
                 "hostname": resolve_hostname(src_ip),
                 "severity": "HIGH",
                 "reason": "; ".join(reasons),
@@ -155,14 +163,14 @@ def run_daemon(interface: str, window_sec: int, log_path: str, port_threshold: i
                     log_alert(log_path, alert)
                     send_desktop_notification(
                         f"NetSentinel [{alert['severity']}]",
-                        f"{alert['source']} ({alert['mac']}): {alert['reason']}",
+                        f"{alert['source']} ({alert['vendor']}): {alert['reason']}",
                     )
     except KeyboardInterrupt:
         console.print("\n[*] NetSentinel Daemon stopped cleanly.")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v5.0 Continuous Background Daemon")
+    parser = argparse.ArgumentParser(description="NetSentinel Continuous Background Daemon")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
     parser.add_argument("--window", type=int, default=15, help="Analysis window in seconds (default: 15)")
     parser.add_argument("--log", default="logs/alerts.jsonl", help="Alert log path (default: logs/alerts.jsonl)")
