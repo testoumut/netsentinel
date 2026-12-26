@@ -5,7 +5,6 @@ import platform
 import signal
 import socket
 import subprocess
-import sys
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -14,6 +13,7 @@ from rich.console import Console
 from rich.table import Table
 from netsentinel.vendor import resolve_vendor, guess_os_from_ttl
 from netsentinel.state import StateStore
+from netsentinel.ml_engine import LiveMLEngine
 
 console = Console()
 
@@ -55,7 +55,7 @@ def log_alert(log_path: str, alert: dict) -> None:
 
 
 def print_alerts_table(alerts: list[dict]) -> None:
-    table = Table(title="NetSentinel v6.0 Live Daemon Alerts", header_style="bold")
+    table = Table(title="NetSentinel v7.0 Hybrid Live Daemon (Rules + SQLite + ML)", header_style="bold")
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
     table.add_column("Source IP")
@@ -66,7 +66,13 @@ def print_alerts_table(alerts: list[dict]) -> None:
 
     for alert in alerts:
         sev = alert["severity"]
-        sev_style = "bold red" if sev == "CRITICAL" else "bold yellow"
+        if sev == "CRITICAL":
+            sev_style = "bold red"
+        elif sev == "HIGH":
+            sev_style = "bold yellow"
+        else:
+            sev_style = "bold magenta"
+
         short_time = alert["timestamp"].split("T")[1].split(".")[0]
         table.add_row(
             short_time,
@@ -85,6 +91,7 @@ def analyze_window(
     packets,
     arp_table: dict,
     state: StateStore,
+    ml_engine: LiveMLEngine,
     ip_macs: dict,
     ip_ttls: dict,
     alert_cooldown: dict,
@@ -96,6 +103,8 @@ def analyze_window(
     now_ts = time.time()
 
     ip_ports = defaultdict(set)
+    ip_pkts = defaultdict(int)
+    ip_bytes = defaultdict(int)
     syn_counts = defaultdict(int)
     fin_counts = defaultdict(int)
     xmas_counts = defaultdict(int)
@@ -125,7 +134,10 @@ def analyze_window(
                 ip_macs[src_ip] = pkt[Ether].src
             dport = int(pkt[TCP].dport)
             flags = int(pkt[TCP].flags)
+
             ip_ports[src_ip].add(dport)
+            ip_pkts[src_ip] += 1
+            ip_bytes[src_ip] += len(pkt)
             db_events.append((now_ts, src_ip, dport))
 
             if flags == 0x02:
@@ -135,14 +147,25 @@ def analyze_window(
             elif flags == 0x29:
                 xmas_counts[src_ip] += 1
 
-    # Persist to SQLite and prune old records
     state.record_events(db_events)
     state.prune_old(max_age_sec=3600)
 
     flagged_fast = set()
 
-    # 1. Fast Window Analysis (Burst scans)
+    # 1. Fast Window Analysis (Rules + Live ML Scoring)
     for src_ip, ports in ip_ports.items():
+        pkt_count = ip_pkts[src_ip]
+        avg_size = ip_bytes[src_ip] / pkt_count if pkt_count else 0.0
+        stealth_count = fin_counts[src_ip] + xmas_counts[src_ip]
+
+        is_ml_anomaly, ml_score = ml_engine.score_host(
+            pkt_count=pkt_count,
+            unique_ports=len(ports),
+            syn_count=syn_counts[src_ip],
+            stealth_count=stealth_count,
+            avg_pkt_size=avg_size,
+        )
+
         reasons = []
         if len(ports) >= port_threshold:
             reasons.append(f"Fast port scan ({len(ports)} unique ports)")
@@ -153,8 +176,12 @@ def analyze_window(
         if xmas_counts[src_ip] >= 5:
             reasons.append(f"Stealth Xmas ({xmas_counts[src_ip]})")
 
+        if is_ml_anomaly:
+            reasons.append(f"ML Anomaly (score={ml_score})")
+
         if reasons:
             flagged_fast.add(src_ip)
+            severity = "HIGH" if (len(ports) >= port_threshold or stealth_count >= 5) else "MEDIUM"
             mac = ip_macs.get(src_ip, "Unknown")
             alerts.append({
                 "timestamp": now_iso,
@@ -163,7 +190,7 @@ def analyze_window(
                 "vendor": resolve_vendor(mac),
                 "os_guess": guess_os_from_ttl(ip_ttls.get(src_ip)),
                 "hostname": resolve_hostname(src_ip),
-                "severity": "HIGH",
+                "severity": severity,
                 "reason": "; ".join(reasons),
             })
 
@@ -172,7 +199,7 @@ def analyze_window(
         if src_ip in flagged_fast:
             continue
         last_alert = alert_cooldown.get(src_ip, 0)
-        if now_ts - last_alert < 120:  # 2-minute cooldown per IP
+        if now_ts - last_alert < 120:
             continue
         alert_cooldown[src_ip] = now_ts
         mac = ip_macs.get(src_ip, "Unknown")
@@ -192,9 +219,11 @@ def analyze_window(
 
 def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: str, db_path: str, port_threshold: int) -> None:
     signal.signal(signal.SIGINT, _handle_sigint)
+    ml_engine = LiveMLEngine()
+
     console.print(
-        f"[bold green][*] NetSentinel v6.0 Daemon started[/bold green] | "
-        f"Interface: {interface} | Fast: {window_sec}s | Slow: {slow_window_sec // 60}m"
+        f"[bold green][*] NetSentinel v7.0 Hybrid Daemon started[/bold green] | "
+        f"Interface: {interface} | Fast: {window_sec}s | Slow: {slow_window_sec // 60}m | ML: Active"
     )
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} (Press Ctrl+C to stop)")
 
@@ -210,6 +239,7 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
             packets,
             arp_table,
             state,
+            ml_engine,
             ip_macs,
             ip_ttls,
             alert_cooldown,
@@ -228,7 +258,7 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v6.0 Stateful Continuous Daemon")
+    parser = argparse.ArgumentParser(description="NetSentinel v7.0 Hybrid Stateful + ML Daemon")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
     parser.add_argument("--window", type=int, default=10, help="Fast analysis window in seconds (default: 10)")
     parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds (default: 900 = 15m)")
