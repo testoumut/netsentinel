@@ -44,3 +44,19 @@ To move beyond synthetic traffic, we evaluated all three engines on **50,000 cle
 1. **Cross-Attack Failure of Static Rules:** Heuristics tuned for TCP port scans fail completely against volumetric DDoS traffic (Recall `0.0004`) while generating a `21.8%` False Positive Rate on benign flows.
 2. **Threshold Sensitivity in Unsupervised ML:** Isolation Forest trained solely on benign flows achieved an ROC-AUC of `0.6515`, indicating partial ranking separation, but missed attacks at the default decision threshold due to unscaled flow-duration/byte features.
 3. **Supervised Performance & Overfitting Caveat:** Random Forest achieved `0.9999` F1 on in-distribution DDoS flows, demonstrating strong supervised separability while highlighting the need for cross-dataset generalization testing against unseen attack families.
+
+---
+
+## 6. Live LAN Red-Team Validation (Kali Linux -> macOS)
+To validate NetSentinel under real network conditions beyond offline datasets, we conducted controlled live red-team exercises on an isolated local area network between a Kali Linux attacker VM (`192.168.1.188`, VirtualBox Bridged + Promiscuous Mode) and a macOS host running NetSentinel live capture on `en0` (`192.168.1.216`).
+
+| Attack Scenario | Tool / Command | Severity | Detected Indicators |
+| :--- | :--- | :---: | :--- |
+| **TCP SYN Port Scan** | `nmap -sS -p 1-100` | `HIGH` | 100 unique ports, 100 SYN packets from `192.168.1.188` |
+| **Stealth FIN & Xmas Scan** | `nmap -sF` & `nmap -sX` (`-p 1-50`) | `HIGH` | 0 SYN packets; 50 FIN packets & 22 Xmas packets detected |
+| **ARP Spoofing / MITM** | Controlled Scapy ARP reply spoofing | `CRITICAL` | Gateway IP (`192.168.1.1`) MAC change detected (`aa:bb:cc:11:22:33` -> `de:ad:be:ef:00:99`) |
+
+![Live Attack Provenance Graph](live_attack_graph.png)
+
+### Key Operational Takeaway
+Live testing confirmed that packet-count-bounded capture (`--count N`) accurately detects burst attacks, but remains vulnerable to low-and-slow reconnaissance (e.g., `nmap -T2`) where background traffic fills the capture buffer before threshold triggers. Addressing this motivates the continuous sliding-window daemon architecture planned for **v5.0**.
