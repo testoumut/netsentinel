@@ -2,20 +2,28 @@ import argparse
 import json
 import os
 import platform
+import signal
 import socket
 import subprocess
+import sys
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from scapy.all import sniff, Ether, IP, TCP, ARP
 from rich.console import Console
 from rich.table import Table
 from netsentinel.vendor import resolve_vendor, guess_os_from_ttl
+from netsentinel.state import StateStore
 
 console = Console()
 
 
+def _handle_sigint(signum, frame):
+    console.print("\n[bold cyan][*] NetSentinel Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
+    os._exit(0)
+
+
 def resolve_hostname(ip: str) -> str:
-    """Resolve local device hostname from IP."""
     try:
         host, _, _ = socket.gethostbyaddr(ip)
         return host
@@ -24,7 +32,6 @@ def resolve_hostname(ip: str) -> str:
 
 
 def send_desktop_notification(title: str, message: str) -> None:
-    """Send native OS notification (macOS via osascript, Linux via notify-send)."""
     system = platform.system()
     safe_msg = message.replace('"', "'")
     try:
@@ -48,7 +55,7 @@ def log_alert(log_path: str, alert: dict) -> None:
 
 
 def print_alerts_table(alerts: list[dict]) -> None:
-    table = Table(title="NetSentinel Live Daemon Alerts", header_style="bold")
+    table = Table(title="NetSentinel v6.0 Live Daemon Alerts", header_style="bold")
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
     table.add_column("Source IP")
@@ -74,17 +81,25 @@ def print_alerts_table(alerts: list[dict]) -> None:
     console.print(table)
 
 
-def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[dict]:
-    """Analyze a single time-window of captured packets."""
+def analyze_window(
+    packets,
+    arp_table: dict,
+    state: StateStore,
+    ip_macs: dict,
+    ip_ttls: dict,
+    alert_cooldown: dict,
+    port_threshold: int = 15,
+    slow_window_sec: int = 900,
+) -> list[dict]:
     alerts = []
-    now = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    now_ts = time.time()
 
     ip_ports = defaultdict(set)
-    ip_macs = {}
-    ip_ttls = {}
     syn_counts = defaultdict(int)
     fin_counts = defaultdict(int)
     xmas_counts = defaultdict(int)
+    db_events = []
 
     for pkt in packets:
         if pkt.haslayer(ARP) and pkt[ARP].op == 2:
@@ -92,7 +107,7 @@ def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[d
             src_mac = pkt[ARP].hwsrc
             if src_ip in arp_table and arp_table[src_ip] != src_mac:
                 alerts.append({
-                    "timestamp": now,
+                    "timestamp": now_iso,
                     "source": src_ip,
                     "mac": src_mac,
                     "vendor": resolve_vendor(src_mac),
@@ -108,9 +123,10 @@ def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[d
             ip_ttls[src_ip] = int(pkt[IP].ttl)
             if pkt.haslayer(Ether):
                 ip_macs[src_ip] = pkt[Ether].src
-            dport = pkt[TCP].dport
+            dport = int(pkt[TCP].dport)
             flags = int(pkt[TCP].flags)
             ip_ports[src_ip].add(dport)
+            db_events.append((now_ts, src_ip, dport))
 
             if flags == 0x02:
                 syn_counts[src_ip] += 1
@@ -119,10 +135,17 @@ def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[d
             elif flags == 0x29:
                 xmas_counts[src_ip] += 1
 
+    # Persist to SQLite and prune old records
+    state.record_events(db_events)
+    state.prune_old(max_age_sec=3600)
+
+    flagged_fast = set()
+
+    # 1. Fast Window Analysis (Burst scans)
     for src_ip, ports in ip_ports.items():
         reasons = []
         if len(ports) >= port_threshold:
-            reasons.append(f"Port scan ({len(ports)} unique ports)")
+            reasons.append(f"Fast port scan ({len(ports)} unique ports)")
         if syn_counts[src_ip] >= port_threshold:
             reasons.append(f"High SYN ({syn_counts[src_ip]})")
         if fin_counts[src_ip] >= 5:
@@ -131,9 +154,10 @@ def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[d
             reasons.append(f"Stealth Xmas ({xmas_counts[src_ip]})")
 
         if reasons:
+            flagged_fast.add(src_ip)
             mac = ip_macs.get(src_ip, "Unknown")
             alerts.append({
-                "timestamp": now,
+                "timestamp": now_iso,
                 "source": src_ip,
                 "mac": mac,
                 "vendor": resolve_vendor(mac),
@@ -143,41 +167,77 @@ def analyze_window(packets, arp_table: dict, port_threshold: int = 15) -> list[d
                 "reason": "; ".join(reasons),
             })
 
+    # 2. Slow Window Analysis (Low-and-Slow -T1/-T2 scans via SQLite)
+    for src_ip, unique_ports in state.get_slow_scanners(window_sec=slow_window_sec, port_threshold=port_threshold):
+        if src_ip in flagged_fast:
+            continue
+        last_alert = alert_cooldown.get(src_ip, 0)
+        if now_ts - last_alert < 120:  # 2-minute cooldown per IP
+            continue
+        alert_cooldown[src_ip] = now_ts
+        mac = ip_macs.get(src_ip, "Unknown")
+        alerts.append({
+            "timestamp": now_iso,
+            "source": src_ip,
+            "mac": mac,
+            "vendor": resolve_vendor(mac),
+            "os_guess": guess_os_from_ttl(ip_ttls.get(src_ip)),
+            "hostname": resolve_hostname(src_ip),
+            "severity": "HIGH",
+            "reason": f"Low-and-Slow scan detected ({unique_ports} unique ports in {slow_window_sec // 60}m window)",
+        })
+
     return alerts
 
 
-def run_daemon(interface: str, window_sec: int, log_path: str, port_threshold: int) -> None:
-    console.print(f"[bold green][*] NetSentinel Daemon started[/bold green] | Interface: {interface} | Window: {window_sec}s")
-    console.print(f"[*] Logging alerts to: {log_path} (Press Ctrl+C to stop)")
+def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: str, db_path: str, port_threshold: int) -> None:
+    signal.signal(signal.SIGINT, _handle_sigint)
+    console.print(
+        f"[bold green][*] NetSentinel v6.0 Daemon started[/bold green] | "
+        f"Interface: {interface} | Fast: {window_sec}s | Slow: {slow_window_sec // 60}m"
+    )
+    console.print(f"[*] State DB: {db_path} | Alerts: {log_path} (Press Ctrl+C to stop)")
 
+    state = StateStore(db_path=db_path)
     arp_table = {}
+    ip_macs = {}
+    ip_ttls = {}
+    alert_cooldown = {}
 
-    try:
-        while True:
-            packets = sniff(iface=interface, timeout=window_sec, store=True)
-            alerts = analyze_window(packets, arp_table, port_threshold=port_threshold)
+    while True:
+        packets = sniff(iface=interface, timeout=window_sec, store=True)
+        alerts = analyze_window(
+            packets,
+            arp_table,
+            state,
+            ip_macs,
+            ip_ttls,
+            alert_cooldown,
+            port_threshold=port_threshold,
+            slow_window_sec=slow_window_sec,
+        )
 
-            if alerts:
-                print_alerts_table(alerts)
-                for alert in alerts:
-                    log_alert(log_path, alert)
-                    send_desktop_notification(
-                        f"NetSentinel [{alert['severity']}]",
-                        f"{alert['source']} ({alert['vendor']}): {alert['reason']}",
-                    )
-    except KeyboardInterrupt:
-        console.print("\n[*] NetSentinel Daemon stopped cleanly.")
+        if alerts:
+            print_alerts_table(alerts)
+            for alert in alerts:
+                log_alert(log_path, alert)
+                send_desktop_notification(
+                    f"NetSentinel [{alert['severity']}]",
+                    f"{alert['source']} ({alert['vendor']}): {alert['reason']}",
+                )
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel Continuous Background Daemon")
+    parser = argparse.ArgumentParser(description="NetSentinel v6.0 Stateful Continuous Daemon")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
-    parser.add_argument("--window", type=int, default=15, help="Analysis window in seconds (default: 15)")
-    parser.add_argument("--log", default="logs/alerts.jsonl", help="Alert log path (default: logs/alerts.jsonl)")
+    parser.add_argument("--window", type=int, default=10, help="Fast analysis window in seconds (default: 10)")
+    parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds (default: 900 = 15m)")
+    parser.add_argument("--log", default="logs/alerts.jsonl", help="Alert log path")
+    parser.add_argument("--db", default="logs/state.db", help="SQLite state database path")
     parser.add_argument("--threshold", type=int, default=15, help="Unique port scan threshold (default: 15)")
     args = parser.parse_args()
 
-    run_daemon(args.interface, args.window, args.log, args.threshold)
+    run_daemon(args.interface, args.window, args.slow_window, args.log, args.db, args.threshold)
 
 
 if __name__ == "__main__":
