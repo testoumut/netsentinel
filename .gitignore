@@ -7,3 +7,4 @@ report.html
 *.egg-info/
 attack_graph.png
 benchmarks/data/*.csv
+logs/

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.netsentinel.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/umutyildirim/netsentinel/venv/bin/python</string>
+        <string>-m</string>
+        <string>netsentinel.daemon</string>
+        <string>-i</string>
+        <string>en0</string>
+        <string>--window</string>
+        <string>15</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/umutyildirim/netsentinel</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/umutyildirim/netsentinel/logs/daemon.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/umutyildirim/netsentinel/logs/daemon.err.log</string>
+</dict>
+</plist>
