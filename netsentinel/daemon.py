@@ -8,19 +8,20 @@ import subprocess
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
-from scapy.all import sniff, Ether, IP, TCP, UDP, ARP, DNS, DNSQR
+from scapy.all import sniff, Ether, IP, TCP, ARP, DNS, DNSQR
 from rich.console import Console
 from rich.table import Table
 from netsentinel.vendor import resolve_vendor, guess_os_from_ttl
 from netsentinel.state import StateStore
 from netsentinel.ml_engine import LiveMLEngine
 from netsentinel.modern_threats import detect_dns_tunneling, C2BeaconTracker
+from netsentinel.ips import ActiveDefenseIPS
 
 console = Console()
 
 
 def _handle_sigint(signum, frame):
-    console.print("\n[bold cyan][*] NetSentinel v8.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
+    console.print("\n[bold cyan][*] NetSentinel v9.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
     os._exit(0)
 
 
@@ -56,44 +57,53 @@ def log_alert(log_path: str, alert: dict) -> None:
 
 
 def print_alert_row(alert: dict) -> None:
-    table = Table(title="NetSentinel v8.0 Real-Time Alert", header_style="bold")
+    table = Table(title="NetSentinel v9.0 Real-Time IDS/IPS Alert", header_style="bold")
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
     table.add_column("Source IP")
     table.add_column("MAC / Vendor")
     table.add_column("OS (TTL)")
-    table.add_column("Host")
+    table.add_column("Action")
     table.add_column("Reasons")
 
     sev = alert["severity"]
     sev_style = "bold red" if sev == "CRITICAL" else ("bold yellow" if sev == "HIGH" else "bold magenta")
+    action_style = "bold red" if "BLOCKED" in alert["action"] else "dim"
     short_time = alert["timestamp"].split("T")[1].split(".")[0]
 
     table.add_row(
         short_time,
         f"[{sev_style}]{sev}[/{sev_style}]",
-        alert["source"],
+        f"{alert['source']}\n[dim]{alert['hostname']}[/dim]",
         f"{alert['mac']}\n[dim]{alert['vendor']}[/dim]",
         alert["os_guess"],
-        alert["hostname"],
+        f"[{action_style}]{alert['action']}[/{action_style}]",
         alert["reason"],
     )
     console.print(table)
 
 
-def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: str, db_path: str, port_threshold: int) -> None:
+def run_daemon(
+    interface: str,
+    window_sec: int,
+    slow_window_sec: int,
+    log_path: str,
+    db_path: str,
+    port_threshold: int,
+    auto_block: bool,
+) -> None:
     signal.signal(signal.SIGINT, _handle_sigint)
 
     ml_engine = LiveMLEngine()
     state = StateStore(db_path=db_path)
     c2_tracker = C2BeaconTracker(min_hits=6, max_jitter_sec=1.5)
+    ips = ActiveDefenseIPS(enabled=auto_block)
 
     arp_table = {}
     ip_macs = {}
     ip_ttls = {}
     alert_cooldown = {}
 
-    # Streaming rolling counters (reset every window_sec)
     win_ports = defaultdict(set)
     win_pkts = defaultdict(int)
     win_bytes = defaultdict(int)
@@ -109,6 +119,11 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
             return
         alert_cooldown[cooldown_key] = now_ts
 
+        action = "ALERT ONLY"
+        if auto_block and severity in ("HIGH", "CRITICAL"):
+            blocked, msg = ips.block_ip(src_ip)
+            action = "BLOCKED (IPS)" if blocked else msg
+
         mac = ip_macs.get(src_ip, "Unknown")
         alert = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -118,11 +133,12 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
             "os_guess": os_override or guess_os_from_ttl(ip_ttls.get(src_ip)),
             "hostname": resolve_hostname(src_ip),
             "severity": severity,
+            "action": action,
             "reason": reason,
         }
         print_alert_row(alert)
         log_alert(log_path, alert)
-        send_desktop_notification(f"NetSentinel [{severity}]", f"{src_ip} ({alert['vendor']}): {reason}")
+        send_desktop_notification(f"NetSentinel [{severity} | {action}]", f"{src_ip}: {reason}")
 
     def on_packet(pkt):
         nonlocal last_tick
@@ -144,7 +160,7 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
                 )
             arp_table[src_ip] = src_mac
 
-        # 2. Instant DNS Tunneling Check (UDP/TCP port 53)
+        # 2. Instant DNS Tunneling Check
         if pkt.haslayer(IP) and pkt.haslayer(DNS) and pkt.haslayer(DNSQR):
             src_ip = pkt[IP].src
             ip_ttls[src_ip] = int(pkt[IP].ttl)
@@ -174,17 +190,16 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
             win_bytes[src_ip] += len(pkt)
             db_buffer.append((now_ts, src_ip, dport))
 
-            if flags == 0x02:  # SYN
+            if flags == 0x02:
                 win_syn[src_ip] += 1
                 is_beacon, b_reason = c2_tracker.record_and_check(src_ip, dst_ip, now_ts)
                 if is_beacon:
                     emit_alert(src_ip, "HIGH", b_reason, cooldown_key=f"c2:{src_ip}:{dst_ip}", cooldown_sec=60)
-            elif flags == 0x01:  # FIN
+            elif flags == 0x01:
                 win_fin[src_ip] += 1
-            elif flags == 0x29:  # Xmas
+            elif flags == 0x29:
                 win_xmas[src_ip] += 1
 
-            # Fire INSTANTLY as soon as threshold is crossed (no 10s wait!)
             if len(win_ports[src_ip]) >= port_threshold:
                 emit_alert(
                     src_ip,
@@ -217,13 +232,11 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
             db_buffer.clear()
             state.prune_old(max_age_sec=3600)
 
-            # ML Scoring on local/suspicious traffic (skip pure high-volume CDN downloads)
             for src_ip, ports in list(win_ports.items()):
                 pkt_count = win_pkts[src_ip]
                 avg_size = win_bytes[src_ip] / pkt_count if pkt_count else 0.0
                 stealth_count = win_fin[src_ip] + win_xmas[src_ip]
 
-                # Filter out normal single-port web/CDN traffic (e.g., Cloudflare) to reduce false positives
                 if len(ports) <= 2 and win_syn[src_ip] <= 3 and stealth_count == 0:
                     continue
 
@@ -243,7 +256,6 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
                         cooldown_sec=45,
                     )
 
-            # Slow-Scan (-T2) Check via SQLite
             for src_ip, unique_ports in state.get_slow_scanners(window_sec=slow_window_sec, port_threshold=port_threshold):
                 emit_alert(
                     src_ip,
@@ -253,7 +265,6 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
                     cooldown_sec=120,
                 )
 
-            # Reset fast-window counters
             win_ports.clear()
             win_pkts.clear()
             win_bytes.clear()
@@ -261,26 +272,31 @@ def run_daemon(interface: str, window_sec: int, slow_window_sec: int, log_path: 
             win_fin.clear()
             win_xmas.clear()
 
-    console.print(
-        f"[bold green][*] NetSentinel v8.0 Real-Time Streaming Daemon started[/bold green] | "
-        f"Interface: {interface} | Mode: Instant Event-Driven + DNS/C2 + ML"
-    )
+    mode_str = "[bold red]IPS ACTIVE (Auto-Block ON)[/bold red]" if auto_block else "[bold green]IDS (Monitor Only)[/bold green]"
+    console.print(f"[bold green][*] NetSentinel v9.0 started[/bold green] | Interface: {interface} | Mode: {mode_str}")
+    console.print(f"[*] Whitelisted IPs: {', '.join(sorted(ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} (Press Ctrl+C to stop)")
 
     sniff(iface=interface, prn=on_packet, store=False)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v8.0 Real-Time Streaming IDS")
+    parser = argparse.ArgumentParser(description="NetSentinel v9.0 Real-Time Streaming IDS/IPS")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
-    parser.add_argument("--window", type=int, default=10, help="ML/SQLite tick interval in seconds (default: 10)")
-    parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds (default: 900)")
+    parser.add_argument("--window", type=int, default=10, help="ML/SQLite tick interval in seconds")
+    parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds")
     parser.add_argument("--log", default="logs/alerts.jsonl", help="Alert log path")
     parser.add_argument("--db", default="logs/state.db", help="SQLite state database path")
-    parser.add_argument("--threshold", type=int, default=15, help="Unique port scan threshold (default: 15)")
+    parser.add_argument("--threshold", type=int, default=15, help="Unique port scan threshold")
+    parser.add_argument("--auto-block", action="store_true", help="Enable Active Defense (IPS) to block HIGH/CRITICAL attackers")
+    parser.add_argument("--unblock-all", action="store_true", help="Flush all NetSentinel firewall blocks and exit")
     args = parser.parse_args()
 
-    run_daemon(args.interface, args.window, args.slow_window, args.log, args.db, args.threshold)
+    if args.unblock_all:
+        console.print(f"[bold cyan][*] {ActiveDefenseIPS.flush_all_blocks()}[/bold cyan]")
+        return
+
+    run_daemon(args.interface, args.window, args.slow_window, args.log, args.db, args.threshold, args.auto_block)
 
 
 if __name__ == "__main__":
