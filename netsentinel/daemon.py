@@ -21,7 +21,7 @@ console = Console()
 
 
 def _handle_sigint(signum, frame):
-    console.print("\n[bold cyan][*] NetSentinel v9.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
+    console.print("\n[bold cyan][*] NetSentinel v11.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
     os._exit(0)
 
 
@@ -57,7 +57,7 @@ def log_alert(log_path: str, alert: dict) -> None:
 
 
 def print_alert_row(alert: dict) -> None:
-    table = Table(title="NetSentinel v9.0 Real-Time IDS/IPS Alert", header_style="bold")
+    table = Table(title="NetSentinel v11.0 Real-Time IDS/IPS Alert", header_style="bold")
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
     table.add_column("Source IP")
@@ -81,6 +81,59 @@ def print_alert_row(alert: dict) -> None:
         alert["reason"],
     )
     console.print(table)
+
+
+def run_calibration(interface: str, duration_sec: int, slice_sec: int = 5) -> None:
+    """Capture live normal LAN traffic and calibrate the Isolation Forest model."""
+    signal.signal(signal.SIGINT, _handle_sigint)
+    console.print(
+        f"[bold cyan][*] Starting ML Calibration[/bold cyan] | Interface: {interface} | Duration: {duration_sec}s"
+    )
+    console.print("[dim]Browse normally (YouTube, web, etc.) so NetSentinel learns your baseline traffic...[/dim]")
+
+    samples: list[list[float]] = []
+    slices = max(1, duration_sec // slice_sec)
+
+    for i in range(slices):
+        packets = sniff(iface=interface, timeout=slice_sec, store=True)
+        ip_ports = defaultdict(set)
+        ip_pkts = defaultdict(int)
+        ip_bytes = defaultdict(int)
+        syn_counts = defaultdict(int)
+        stealth_counts = defaultdict(int)
+
+        for pkt in packets:
+            if pkt.haslayer(IP) and pkt.haslayer(TCP):
+                src_ip = pkt[IP].src
+                flags = int(pkt[TCP].flags)
+                ip_ports[src_ip].add(int(pkt[TCP].dport))
+                ip_pkts[src_ip] += 1
+                ip_bytes[src_ip] += len(pkt)
+                if flags == 0x02:
+                    syn_counts[src_ip] += 1
+                elif flags in (0x01, 0x29):
+                    stealth_counts[src_ip] += 1
+
+        for src_ip, pkts in ip_pkts.items():
+            if pkts <= 0:
+                continue
+            avg_size = ip_bytes[src_ip] / pkts
+            samples.append([
+                float(pkts),
+                float(len(ip_ports[src_ip])),
+                syn_counts[src_ip] / pkts,
+                stealth_counts[src_ip] / pkts,
+                float(avg_size),
+            ])
+
+        console.print(f"  [{i + 1}/{slices}] Captured {len(packets)} packets | Total host profiles: {len(samples)}")
+
+    engine = LiveMLEngine()
+    stats = engine.train_from_samples(samples)
+    console.print(
+        f"[bold green][+] Calibration complete![/bold green] "
+        f"Real profiles: {stats['real_samples']} | Training set: {stats['total_samples']} | Saved: {stats['model_path']}"
+    )
 
 
 def run_daemon(
@@ -225,7 +278,7 @@ def run_daemon(
                     cooldown_sec=20,
                 )
 
-        # 4. Periodic Tick (SQLite Slow-Scan + ML Anomaly Scoring)
+        # 4. Periodic Tick (SQLite Slow-Scan + Calibrated ML Anomaly Scoring)
         if now_ts - last_tick >= window_sec:
             last_tick = now_ts
             state.record_events(db_buffer)
@@ -273,7 +326,7 @@ def run_daemon(
             win_xmas.clear()
 
     mode_str = "[bold red]IPS ACTIVE (Auto-Block ON)[/bold red]" if auto_block else "[bold green]IDS (Monitor Only)[/bold green]"
-    console.print(f"[bold green][*] NetSentinel v9.0 started[/bold green] | Interface: {interface} | Mode: {mode_str}")
+    console.print(f"[bold green][*] NetSentinel v11.0 started[/bold green] | Interface: {interface} | Mode: {mode_str}")
     console.print(f"[*] Whitelisted IPs: {', '.join(sorted(ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} (Press Ctrl+C to stop)")
 
@@ -281,7 +334,7 @@ def run_daemon(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v9.0 Real-Time Streaming IDS/IPS")
+    parser = argparse.ArgumentParser(description="NetSentinel v11.0 Real-Time Streaming IDS/IPS + Self-Calibrating ML")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
     parser.add_argument("--window", type=int, default=10, help="ML/SQLite tick interval in seconds")
     parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds")
@@ -290,10 +343,15 @@ def main():
     parser.add_argument("--threshold", type=int, default=15, help="Unique port scan threshold")
     parser.add_argument("--auto-block", action="store_true", help="Enable Active Defense (IPS) to block HIGH/CRITICAL attackers")
     parser.add_argument("--unblock-all", action="store_true", help="Flush all NetSentinel firewall blocks and exit")
+    parser.add_argument("--calibrate", type=int, metavar="SECONDS", help="Capture live normal traffic for N seconds and calibrate ML model")
     args = parser.parse_args()
 
     if args.unblock_all:
         console.print(f"[bold cyan][*] {ActiveDefenseIPS.flush_all_blocks()}[/bold cyan]")
+        return
+
+    if args.calibrate:
+        run_calibration(args.interface, args.calibrate)
         return
 
     run_daemon(args.interface, args.window, args.slow_window, args.log, args.db, args.threshold, args.auto_block)
