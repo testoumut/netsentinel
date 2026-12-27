@@ -1,6 +1,7 @@
 import json
 import os
-from fastapi import FastAPI, HTTPException
+import secrets
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 import uvicorn
 from netsentinel.ips import ActiveDefenseIPS
@@ -9,6 +10,12 @@ app = FastAPI(title="NetSentinel")
 
 ALERTS_PATH = "logs/alerts.jsonl"
 EVIDENCE_DIR = os.path.abspath("logs/evidence")
+API_TOKEN = os.environ.get("NETSENTINEL_API_KEY") or secrets.token_urlsafe(24)
+
+
+def require_auth(x_api_key: str | None) -> None:
+    if not x_api_key or not secrets.compare_digest(x_api_key, API_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing X-API-Key")
 
 
 def load_alerts(limit: int = 300) -> list[dict]:
@@ -44,14 +51,16 @@ def download_evidence(filename: str):
 
 
 @app.post("/api/block/{ip}")
-def block_ip(ip: str):
+def block_ip(ip: str, x_api_key: str | None = Header(default=None)):
+    require_auth(x_api_key)
     ips = ActiveDefenseIPS(enabled=True)
     ok, msg = ips.block_ip(ip)
     return {"ok": ok, "message": msg}
 
 
 @app.post("/api/unblock-all")
-def unblock_all():
+def unblock_all(x_api_key: str | None = Header(default=None)):
+    require_auth(x_api_key)
     msg = ActiveDefenseIPS.flush_all_blocks()
     return {"ok": True, "message": msg}
 
@@ -455,15 +464,24 @@ async function fetchAlerts() {
   }
 }
 
+function getToken() {
+  let t = sessionStorage.getItem("ns_token");
+  if (!t) {
+    t = prompt("Enter NetSentinel API Token (printed in terminal):");
+    if (t) sessionStorage.setItem("ns_token", t.trim());
+  }
+  return t || "";
+}
+
 async function blockSource(ip) {
   if (!ip) return;
-  const res = await fetch(`/api/block/${encodeURIComponent(ip)}`, { method: "POST" });
+  const res = await fetch(`/api/block/${encodeURIComponent(ip)}`, { method: "POST", headers: { "X-API-Key": getToken() } });
   const data = await res.json();
   alert(data.message || "Done");
 }
 
 async function flushBlocks() {
-  const res = await fetch("/api/unblock-all", { method: "POST" });
+  const res = await fetch("/api/unblock-all", { method: "POST", headers: { "X-API-Key": getToken() } });
   const data = await res.json();
   alert(data.message || "Flushed");
 }
@@ -482,6 +500,7 @@ def index():
 
 
 def main():
+    print(f"[*] Web SOC API Token (X-API-Key): {API_TOKEN}")
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
 
 

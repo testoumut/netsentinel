@@ -9,3 +9,6 @@ attack_graph.png
 benchmarks/data/*.csv
 logs/
 data/
+models/
+live_report.html
+live_stealth_graph.png

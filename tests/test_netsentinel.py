@@ -126,3 +126,34 @@ def test_ips_circuit_breaker():
 
         ok_trip, msg_trip = ips.block_ip("198.51.100.99", now=2010.0)
         assert not ok_trip and "CIRCUIT BREAKER" in msg_trip
+
+
+def test_ips_crash_restart_persistence():
+    from netsentinel.ips import ActiveDefenseIPS
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = os.path.join(tmp, "blocked.json")
+        ips1 = ActiveDefenseIPS(enabled=True, block_ttl_sec=300, state_path=state_file, dry_run=True)
+        ok, _ = ips1.block_ip("198.51.100.42", now=5000.0)
+        assert ok
+
+        # Simulate process crash & restart with a fresh instance
+        ips2 = ActiveDefenseIPS(enabled=True, block_ttl_sec=300, state_path=state_file, dry_run=True)
+        assert "198.51.100.42" in ips2.blocked_ips
+        ok_dup, msg_dup = ips2.block_ip("198.51.100.42", now=5010.0)
+        assert not ok_dup and "Already Blocked" in msg_dup
+
+
+def test_web_api_requires_auth():
+    from fastapi.testclient import TestClient
+    from netsentinel.web import app, API_TOKEN
+
+    client = TestClient(app)
+    res_no_auth = client.post("/api/block/203.0.113.5")
+    assert res_no_auth.status_code == 401
+
+    res_bad_auth = client.post("/api/block/203.0.113.5", headers={"X-API-Key": "wrong-token"})
+    assert res_bad_auth.status_code == 401
+
+    res_health = client.get("/api/alerts")
+    assert res_health.status_code == 200
+    assert len(API_TOKEN) >= 16

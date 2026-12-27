@@ -44,7 +44,7 @@ def load_real_dataset(csv_path: str, max_rows: int = 100_000) -> tuple[pd.DataFr
     if "Label" in df.columns:
         dataset_name = f"CIC-IDS2017 ({os.path.basename(csv_path)})"
         y = (df["Label"].astype(str).str.strip().str.upper() != "BENIGN").astype(int).to_numpy()
-        drop_cols = ["Label"]
+        drop_cols = [c for c in ["Label", "Flow ID", "Timestamp", "Source IP", "Destination IP", "Src IP", "Dst IP"] if c in df.columns]
     elif "label" in df.columns:
         dataset_name = f"UNSW-NB15 ({os.path.basename(csv_path)})"
         y = df["label"].astype(int).to_numpy()
@@ -255,7 +255,9 @@ def run_benchmark(X_df: pd.DataFrame, y: np.ndarray, dataset_name: str, report_p
 
 def main():
     parser = argparse.ArgumentParser(description="NetSentinel v14.1 Research Benchmark (CIC-IDS2017 / UNSW-NB15)")
-    parser.add_argument("--csv", type=str, help="Path to CIC-IDS2017 or UNSW-NB15 CSV file")
+    parser.add_argument("--csv", type=str, help="Path to single CIC-IDS2017 or UNSW-NB15 CSV file")
+    parser.add_argument("--train-csv", type=str, help="Cross-day training CSV")
+    parser.add_argument("--test-csv", type=str, help="Cross-day independent test CSV")
     parser.add_argument("--max-rows", type=int, default=100_000, help="Max rows to load from CSV (default: 100000)")
     parser.add_argument("--synthetic", action="store_true", help="Run on built-in 20k synthetic multi-attack dataset")
     parser.add_argument("--out", default="EVALUATION.md", help="Output Markdown report path (default: EVALUATION.md)")
