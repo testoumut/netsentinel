@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "netsentinel"
-version = "0.3.6"
+version = "0.3.9"
 description = "Real-time NDR/IPS engine with MITRE ATT&CK mapping, XAI, Forensics PCAP, and SIEM CEF export"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -37,7 +37,13 @@ console = Console()
 
 
 STOP_EVENT = threading.Event()
-SPOOFABLE_MITRE = {"T1557.002", "T1498", "T1557"}
+
+
+def _cap_map(m: dict, limit: int = 5000) -> None:
+    if len(m) > limit:
+        for k in list(m.keys())[: limit // 4]:
+            m.pop(k, None)
+SPOOFABLE_MITRE = {"T1557.002", "T1498", "T1557", "T1046", "T1110"}
 
 def _handle_sigint(signum, frame):
     console.print("\n[bold cyan][*] Shutting down NetSentinel cleanly (flushing buffers)...[/bold cyan]")
@@ -283,24 +289,24 @@ def run_daemon(
         if pkt.haslayer(ARP) and pkt[ARP].op == 2:
             src_ip = pkt[ARP].psrc
             src_mac = pkt[ARP].hwsrc
-            ip_macs[src_ip] = src_mac
-            if src_ip in arp_table and arp_table[src_ip] != src_mac:
+            _cap_map(ip_macs); ip_macs[src_ip] = src_mac
+            if src_ip in arp_table and _cap_map(arp_table); arp_table[src_ip] != src_mac:
                 emit_alert(
                     src_ip,
                     "CRITICAL",
                     "T1557.002",
-                    f"ARP Spoofing / MITM: {src_ip} changed MAC {arp_table[src_ip]} -> {src_mac}",
+                    f"ARP Spoofing / MITM: {src_ip} changed MAC {_cap_map(arp_table); arp_table[src_ip]} -> {src_mac}",
                     cooldown_key=f"arp:{src_ip}",
                     cooldown_sec=15,
                     os_override="N/A (Layer 2)",
                 )
-            arp_table[src_ip] = src_mac
+            _cap_map(arp_table); arp_table[src_ip] = src_mac
 
         # 2. Instant Rogue DHCP / DHCP Starvation Check (T1557)
         if pkt.haslayer(DHCP) and pkt.haslayer(Ether):
             src_mac = pkt[Ether].src
             src_ip = pkt[IP].src if pkt.haslayer(IP) else "0.0.0.0"
-            ip_macs[src_ip] = src_mac
+            _cap_map(ip_macs); ip_macs[src_ip] = src_mac
             for opt in pkt[DHCP].options:
                 if isinstance(opt, tuple) and opt[0] == "message-type":
                     msg_type = opt[1]
@@ -318,9 +324,9 @@ def run_daemon(
         if pkt.haslayer(IP) and pkt.haslayer(ICMP) and pkt.haslayer(Raw):
             if pkt[ICMP].type == 8:
                 src_ip = pkt[IP].src
-                ip_ttls[src_ip] = int(pkt[IP].ttl)
+                _cap_map(ip_ttls); ip_ttls[src_ip] = int(pkt[IP].ttl)
                 if pkt.haslayer(Ether):
-                    ip_macs[src_ip] = pkt[Ether].src
+                    _cap_map(ip_macs); ip_macs[src_ip] = pkt[Ether].src
                 is_icmp_tun, reason = detect_icmp_tunneling(bytes(pkt[Raw].load))
                 if is_icmp_tun:
                     emit_alert(src_ip, "CRITICAL", "T1095", reason, cooldown_key=f"icmp:{src_ip}", cooldown_sec=15)
@@ -328,9 +334,9 @@ def run_daemon(
         # 4. Instant DNS Tunneling Check (T1071.004)
         if pkt.haslayer(IP) and pkt.haslayer(DNS) and pkt.haslayer(DNSQR):
             src_ip = pkt[IP].src
-            ip_ttls[src_ip] = int(pkt[IP].ttl)
+            _cap_map(ip_ttls); ip_ttls[src_ip] = int(pkt[IP].ttl)
             if pkt.haslayer(Ether):
-                ip_macs[src_ip] = pkt[Ether].src
+                _cap_map(ip_macs); ip_macs[src_ip] = pkt[Ether].src
             try:
                 qname = pkt[DNSQR].qname.decode("utf-8", errors="ignore")
                 is_tunnel, reason = detect_dns_tunneling(qname)
@@ -343,9 +349,9 @@ def run_daemon(
         if pkt.haslayer(IP) and pkt.haslayer(UDP):
             src_ip = pkt[IP].src
             dport = int(pkt[UDP].dport)
-            ip_ttls[src_ip] = int(pkt[IP].ttl)
+            _cap_map(ip_ttls); ip_ttls[src_ip] = int(pkt[IP].ttl)
             if pkt.haslayer(Ether):
-                ip_macs[src_ip] = pkt[Ether].src
+                _cap_map(ip_macs); ip_macs[src_ip] = pkt[Ether].src
             is_uflood, reason = flood_tracker.record_and_check(src_ip, "UDP", dport, now_ts)
             if is_uflood:
                 emit_alert(src_ip, "CRITICAL", "T1498", reason, cooldown_key=f"uflood:{src_ip}:{dport}", cooldown_sec=20)
@@ -354,9 +360,9 @@ def run_daemon(
         if pkt.haslayer(IP) and pkt.haslayer(TCP):
             src_ip = pkt[IP].src
             dst_ip = pkt[IP].dst
-            ip_ttls[src_ip] = int(pkt[IP].ttl)
+            _cap_map(ip_ttls); ip_ttls[src_ip] = int(pkt[IP].ttl)
             if pkt.haslayer(Ether):
-                ip_macs[src_ip] = pkt[Ether].src
+                _cap_map(ip_macs); ip_macs[src_ip] = pkt[Ether].src
 
             sport = int(pkt[TCP].sport)
             dport = int(pkt[TCP].dport)

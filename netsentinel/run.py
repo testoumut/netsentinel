@@ -44,7 +44,7 @@ def main():
         for proc in (daemon_proc, web_proc):
             if proc.poll() is None:
                 proc.kill()
-        os._exit(0)
+        sys.exit(0)
 
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)

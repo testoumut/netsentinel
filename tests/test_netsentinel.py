@@ -311,3 +311,18 @@ def test_single_version_source_and_gateway_helper():
     assert app.version == __version__
     gw = detect_default_gateway()
     assert gw is None or isinstance(gw, str)
+
+
+def test_flow_idle_timeout_and_inbound_direction():
+    from netsentinel.flows import FlowTable
+
+    ft = FlowTable(exfil_bytes_threshold=1000, exfil_ratio_threshold=5.0, idle_timeout_sec=60.0)
+    # External -> Private large download should NOT trigger outbound exfiltration
+    _, alerts_in = ft.update("198.51.100.20", "10.0.0.5", 443, 50000, "TCP", 5000, 1000.0)
+    assert not alerts_in
+
+    # Stale flow should reset after idle_timeout_sec
+    rec1, _ = ft.update("10.0.0.5", "198.51.100.30", 51000, 443, "TCP", 400, 1000.0)
+    assert rec1.bytes_out == 400
+    rec2, _ = ft.update("10.0.0.5", "198.51.100.30", 51000, 443, "TCP", 200, 1100.0)
+    assert rec2.bytes_out == 200

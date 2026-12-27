@@ -1,3 +1,4 @@
+import ipaddress
 import hashlib
 import struct
 from dataclasses import dataclass
@@ -121,6 +122,26 @@ def check_sni_threat(sni: str | None) -> tuple[bool, str, str]:
     return False, "", ""
 
 
+_LOCAL_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("::1/128"),
+)
+
+
+def _is_private_ip(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+        return any(addr in net for net in _LOCAL_NETS if addr.version == net.version)
+    except ValueError:
+        return False
+
+
 class FlowTable:
     """Bounded bidirectional 5-tuple flow tracker with outbound exfiltration detection."""
 
@@ -129,10 +150,12 @@ class FlowTable:
         max_flows: int = 5000,
         exfil_bytes_threshold: int = 10_000_000,
         exfil_ratio_threshold: float = 10.0,
+        idle_timeout_sec: float = 300.0,
     ):
         self.max_flows = max_flows
         self.exfil_bytes_threshold = exfil_bytes_threshold
         self.exfil_ratio_threshold = exfil_ratio_threshold
+        self.idle_timeout_sec = idle_timeout_sec
         self.flows: dict[tuple, FlowRecord] = {}
 
     def _canonical_key(self, src_ip: str, dst_ip: str, sport: int, dport: int, proto: str) -> tuple:
@@ -154,6 +177,9 @@ class FlowTable:
         """Update bidirectional flow and return (flow_record, list of (severity, mitre, reason))."""
         key = self._canonical_key(src_ip, dst_ip, sport, dport, proto)
         alerts: list[tuple[str, str, str]] = []
+
+        if key in self.flows and (ts - self.flows[key].last_ts) > self.idle_timeout_sec:
+            self.flows.pop(key, None)
 
         if key not in self.flows:
             if len(self.flows) >= self.max_flows:
@@ -187,7 +213,8 @@ class FlowTable:
                 if flagged:
                     alerts.append(("HIGH", mitre, f"{reason} [JA4: {ja4}]"))
 
-        if not rec.exfil_alerted and rec.bytes_out >= self.exfil_bytes_threshold:
+        is_outbound = _is_private_ip(rec.src_ip) and not _is_private_ip(rec.dst_ip)
+        if not rec.exfil_alerted and is_outbound and rec.bytes_out >= self.exfil_bytes_threshold:
             ratio = rec.bytes_out / max(1, rec.bytes_in)
             if ratio >= self.exfil_ratio_threshold:
                 rec.exfil_alerted = True

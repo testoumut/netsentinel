@@ -254,14 +254,23 @@ def enqueue_ips_command(action: str, ip: str | None = None, cmd_path: str = "log
 
 
 def drain_ips_commands(ips: ActiveDefenseIPS, cmd_path: str = "logs/ips_commands.jsonl") -> list[tuple[str, str]]:
-    """Drain and execute queued IPS commands inside the Daemon."""
+    """Atomically claim and execute queued IPS commands inside the Daemon."""
     if not os.path.exists(cmd_path):
         return []
+    proc_path = f"{cmd_path}.processing"
+    try:
+        os.replace(cmd_path, proc_path)
+    except FileNotFoundError:
+        return []
     results: list[tuple[str, str]] = []
-    with open(cmd_path, "r+", encoding="utf-8") as f:
-        lines = f.readlines()
-        f.seek(0)
-        f.truncate()
+    try:
+        with open(proc_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    finally:
+        try:
+            os.remove(proc_path)
+        except OSError:
+            pass
     for line in lines:
         line = line.strip()
         if not line:
