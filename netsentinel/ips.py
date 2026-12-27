@@ -102,13 +102,17 @@ class ActiveDefenseIPS:
         if not self.state_path:
             return
         try:
-            os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+            os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
             payload = {
                 "blocked_ips": self.blocked_ips,
                 "block_timestamps": list(self.block_history),
             }
-            with open(self.state_path, "w", encoding="utf-8") as f:
+            tmp_path = f"{self.state_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.state_path)
         except Exception as exc:
             logger.warning("Failed to save IPS state to %s: %s", self.state_path, exc)
 
@@ -177,7 +181,7 @@ class ActiveDefenseIPS:
         try:
             if self.system == "Darwin":
                 subprocess.run(
-                    ["pfctl", "-t", "netsentinel_block", "-T", "add", ip],
+                    ["pfctl", "-a", "netsentinel", "-t", "netsentinel_block", "-T", "add", ip],
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -199,7 +203,7 @@ class ActiveDefenseIPS:
         try:
             if self.system == "Darwin":
                 res = subprocess.run(
-                    ["pfctl", "-t", "netsentinel_block", "-T", "delete", ip],
+                    ["pfctl", "-a", "netsentinel", "-t", "netsentinel_block", "-T", "delete", ip],
                     check=False,
                     capture_output=True,
                     text=True,
@@ -228,7 +232,7 @@ class ActiveDefenseIPS:
         try:
             if system == "Darwin":
                 subprocess.run(
-                    ["pfctl", "-t", "netsentinel_block", "-T", "flush"],
+                    ["pfctl", "-a", "netsentinel", "-t", "netsentinel_block", "-T", "flush"],
                     check=False,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -244,7 +248,7 @@ class ActiveDefenseIPS:
 
 def enqueue_ips_command(action: str, ip: str | None = None, cmd_path: str = "logs/ips_commands.jsonl") -> None:
     """Append an IPS command from Web UI for the Daemon (sole IPS authority) to execute."""
-    os.makedirs(os.path.dirname(cmd_path), exist_ok=True)
+    os.makedirs(os.path.dirname(cmd_path) or ".", exist_ok=True)
     with open(cmd_path, "a", encoding="utf-8") as f:
         f.write(json.dumps({"action": action, "ip": ip, "ts": time.time()}) + "\n")
 

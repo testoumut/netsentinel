@@ -7,7 +7,7 @@ class StateStore:
     """SQLite-backed sliding-window memory for detecting low-and-slow (-T1/-T2) scans."""
 
     def __init__(self, db_path: str = "logs/state.db"):
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self._init_db()
 
