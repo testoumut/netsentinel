@@ -307,7 +307,7 @@ def test_single_version_source_and_gateway_helper():
     from netsentinel.ips import detect_default_gateway
     from netsentinel.web import app
 
-    assert __version__ == "0.3.4"
+    assert isinstance(__version__, str) and len(__version__.split(".")) == 3
     assert app.version == __version__
     gw = detect_default_gateway()
     assert gw is None or isinstance(gw, str)

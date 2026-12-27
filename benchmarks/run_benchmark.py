@@ -1,3 +1,4 @@
+from netsentinel import __version__
 import argparse
 import os
 import time
@@ -254,7 +255,7 @@ def run_benchmark(X_df: pd.DataFrame, y: np.ndarray, dataset_name: str, report_p
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v14.1 Research Benchmark (CIC-IDS2017 / UNSW-NB15)")
+    parser = argparse.ArgumentParser(description=f"NetSentinel v{__version__} Research Benchmark (CIC-IDS2017 / UNSW-NB15)")
     parser.add_argument("--csv", type=str, help="Path to single CIC-IDS2017 or UNSW-NB15 CSV file")
     parser.add_argument("--train-csv", type=str, help="Cross-day training CSV")
     parser.add_argument("--test-csv", type=str, help="Cross-day independent test CSV")

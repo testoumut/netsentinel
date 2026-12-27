@@ -71,20 +71,19 @@ class ActiveDefenseIPS:
             logger.warning("Firewall initialization failed (%s): %s", self.system, exc)
 
     def _build_whitelist(self) -> set[str]:
-        wl = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
+        wl = {"127.0.0.1", "::1", "0.0.0.0"}
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(("8.8.8.8", 80))
             local_ip = s.getsockname()[0]
             s.close()
             wl.add(local_ip)
-            parts = local_ip.split(".")
-            if len(parts) == 4:
-                wl.add(f"{parts[0]}.{parts[1]}.{parts[2]}.1")
         except Exception:
             pass
+        gw = detect_default_gateway()
+        if gw:
+            wl.add(gw)
         return wl
-
     def _load_state(self) -> None:
         if not self.state_path or not os.path.exists(self.state_path):
             return
