@@ -273,7 +273,7 @@ def run_daemon(
 
         # 3. Instant ICMP Tunneling Check (T1095)
         if pkt.haslayer(IP) and pkt.haslayer(ICMP) and pkt.haslayer(Raw):
-            if pkt[ICMP].type in (8, 0):
+            if pkt[ICMP].type == 8:
                 src_ip = pkt[IP].src
                 ip_ttls[src_ip] = int(pkt[IP].ttl)
                 if pkt.haslayer(Ether):
@@ -321,7 +321,8 @@ def run_daemon(
             win_ports[src_ip].add(dport)
             win_pkts[src_ip] += 1
             win_bytes[src_ip] += len(pkt)
-            db_buffer.append((now_ts, src_ip, dport))
+            if flags in (0x02, 0x01, 0x29):
+                db_buffer.append((now_ts, src_ip, dport))
 
             if flags == 0x02:
                 win_syn[src_ip] += 1
@@ -347,7 +348,7 @@ def run_daemon(
             elif flags == 0x29:
                 win_xmas[src_ip] += 1
 
-            if len(win_ports[src_ip]) >= port_threshold:
+            if len(win_ports[src_ip]) >= port_threshold and win_syn[src_ip] >= 5:
                 emit_alert(
                     src_ip,
                     "HIGH",
