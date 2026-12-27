@@ -227,6 +227,8 @@ def run_daemon(
                 log_alert(log_path, alert)
                 siem.export(alert)
                 send_desktop_notification(f"NetSentinel [{severity} | {mitre}]", f"{src_ip}: {reason}")
+            except Exception as exc:
+                console.print(f"[red][!] Alert worker error (isolated): {exc}[/red]")
             finally:
                 alert_queue.task_done()
 
@@ -261,7 +263,7 @@ def run_daemon(
                 ip_ttls.get(src_ip), os_override, severity in ("HIGH", "CRITICAL")
             ))
         except queue.Full:
-            pass
+            console.print("[yellow][!] Alert queue full: alert dropped[/yellow]")
 
         if mitre != "KILL-CHAIN":
             is_chain, chain_reason = killchain_tracker.record_alert(src_ip, mitre, now_ts)

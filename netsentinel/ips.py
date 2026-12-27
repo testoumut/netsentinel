@@ -1,3 +1,4 @@
+import logging
 import ipaddress
 import json
 import os
@@ -5,6 +6,9 @@ import platform
 import socket
 import subprocess
 import time
+
+
+logger = logging.getLogger("netsentinel.ips")
 
 
 class ActiveDefenseIPS:
@@ -43,8 +47,8 @@ class ActiveDefenseIPS:
                 pf_rule = "table <netsentinel_block> persist\nblock drop in quick from <netsentinel_block>\n"
                 subprocess.run(["pfctl", "-e"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["pfctl", "-a", "netsentinel", "-f", "-"], input=pf_rule.encode(), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Firewall initialization failed (%s): %s", self.system, exc)
 
     def _build_whitelist(self) -> set[str]:
         wl = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
@@ -162,24 +166,32 @@ class ActiveDefenseIPS:
         except Exception as e:
             return False, f"Firewall error: {e}"
 
-    def _os_unblock(self, ip: str) -> None:
+    def _os_unblock(self, ip: str) -> tuple[bool, str]:
         try:
             if self.system == "Darwin":
-                subprocess.run(
+                res = subprocess.run(
                     ["pfctl", "-t", "netsentinel_block", "-T", "delete", ip],
                     check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
                 )
             elif self.system == "Linux":
-                subprocess.run(
+                res = subprocess.run(
                     ["iptables", "-D", "NETSENTINEL", "-s", ip, "-j", "DROP"],
                     check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
                 )
-        except Exception:
-            pass
+            else:
+                return False, f"Unsupported OS: {self.system}"
+            if res.returncode != 0:
+                err = (res.stderr or "").strip() or f"exit code {res.returncode}"
+                logger.warning("Firewall unblock failed for %s: %s", ip, err)
+                return False, err
+            return True, "OK"
+        except Exception as exc:
+            logger.warning("Firewall unblock exception for %s: %s", ip, exc)
+            return False, str(exc)
 
     @staticmethod
     def flush_all_blocks(state_path: str = "logs/blocked_ips.json") -> str:
