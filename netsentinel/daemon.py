@@ -382,6 +382,8 @@ def run_daemon(
             state.record_events(db_buffer)
             db_buffer.clear()
             state.prune_old(max_age_sec=3600)
+            for unblocked in ips.expire_blocks(now_ts):
+                console.print(f"[dim][*] IPS TTL expired: automatically unblocked {unblocked}[/dim]")
 
             for src_ip, ports in list(win_ports.items()):
                 pkt_count = win_pkts[src_ip]

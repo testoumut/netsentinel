@@ -1,92 +1,184 @@
+import ipaddress
+import json
+import os
 import platform
 import socket
 import subprocess
+import time
 
 
 class ActiveDefenseIPS:
-    """Cross-platform IPS engine (macOS pfctl anchor / Linux iptables) with safety whitelist."""
+    """OS-level IPS (pfctl/iptables) with TTL auto-unblock, persistent state, and circuit breaker."""
 
-    ANCHOR_NAME = "com.apple/netsentinel"
-
-    def __init__(self, enabled: bool = False, extra_whitelist: list[str] | None = None):
+    def __init__(
+        self,
+        enabled: bool = False,
+        block_ttl_sec: int = 900,
+        max_blocks_per_hour: int = 10,
+        state_path: str = "logs/blocked_ips.json",
+        dry_run: bool = False,
+    ):
         self.enabled = enabled
+        self.block_ttl_sec = block_ttl_sec
+        self.max_blocks_per_hour = max_blocks_per_hour
+        self.state_path = state_path
+        self.dry_run = dry_run
         self.system = platform.system()
-        self.blocked_ips: set[str] = set()
-        self.whitelist: set[str] = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
+        self.whitelist = self._build_whitelist()
+        self.blocked_ips: dict[str, float] = {}  # ip -> expires_at_ts
+        self.block_history: list[float] = []     # timestamps of recent blocks
+        self.circuit_open = False
+        self._load_state()
 
-        # Protect local host IP and default gateway automatically
-        local_ip = self._get_local_ip()
-        if local_ip:
-            self.whitelist.add(local_ip)
-            parts = local_ip.split(".")
-            if len(parts) == 4:
-                self.whitelist.add(f"{parts[0]}.{parts[1]}.{parts[2]}.1")
-
-        if extra_whitelist:
-            self.whitelist.update(extra_whitelist)
-
-        if self.enabled and self.system == "Darwin":
-            # Ensure macOS Packet Filter (pf) is enabled
-            subprocess.run(["pfctl", "-e"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-    def _get_local_ip(self) -> str | None:
+    def _build_whitelist(self) -> set[str]:
+        wl = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
+            local_ip = s.getsockname()[0]
             s.close()
-            return ip
+            wl.add(local_ip)
+            parts = local_ip.split(".")
+            if len(parts) == 4:
+                wl.add(f"{parts[0]}.{parts[1]}.{parts[2]}.1")
         except Exception:
-            return None
+            pass
+        return wl
 
-    def block_ip(self, ip: str) -> tuple[bool, str]:
-        """Block an attacker IP at the OS firewall level."""
+    def _load_state(self) -> None:
+        if not self.state_path or not os.path.exists(self.state_path):
+            return
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.blocked_ips = {k: float(v) for k, v in data.items()}
+        except Exception:
+            self.blocked_ips = {}
+
+    def _save_state(self) -> None:
+        if not self.state_path:
+            return
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump(self.blocked_ips, f, indent=2)
+
+    def _is_valid_ip(self, ip: str) -> bool:
+        try:
+            ipaddress.ip_address(ip)
+            return True
+        except ValueError:
+            return False
+
+    def _check_circuit_breaker(self, now: float) -> bool:
+        cutoff = now - 3600.0
+        self.block_history = [t for t in self.block_history if t >= cutoff]
+        if len(self.block_history) >= self.max_blocks_per_hour:
+            self.circuit_open = True
+            return True
+        self.circuit_open = False
+        return False
+
+    def block_ip(self, ip: str, now: float | None = None) -> tuple[bool, str]:
+        now = now if now is not None else time.time()
         if not self.enabled:
             return False, "IPS disabled"
+        if not self._is_valid_ip(ip):
+            return False, "Invalid IP"
         if ip in self.whitelist:
-            return False, f"Skipped (whitelisted: {ip})"
-        if ip in self.blocked_ips:
-            return False, f"Already blocked: {ip}"
+            return False, "Whitelisted (Protected)"
+        if ip in self.blocked_ips and self.blocked_ips[ip] > now:
+            return False, "Already Blocked"
+        if self._check_circuit_breaker(now):
+            return False, "CIRCUIT BREAKER OPEN (Safety Pause)"
 
-        self.blocked_ips.add(ip)
+        if not self.dry_run:
+            ok, err = self._os_block(ip)
+            if not ok:
+                return False, err
 
-        if self.system == "Darwin":
-            rules = "\n".join(
-                f"block drop quick from {b_ip} to any\nblock drop quick from any to {b_ip}"
-                for b_ip in sorted(self.blocked_ips)
-            ) + "\n"
-            res = subprocess.run(
-                ["pfctl", "-a", self.ANCHOR_NAME, "-f", "-"],
-                input=rules.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
-            if res.returncode == 0:
-                return True, f"BLOCKED via macOS pfctl ({ip})"
-            return False, f"pfctl error: {res.stderr.decode().strip()}"
+        self.blocked_ips[ip] = now + self.block_ttl_sec
+        self.block_history.append(now)
+        self._save_state()
+        return True, f"BLOCKED (TTL {self.block_ttl_sec // 60}m)"
 
-        if self.system == "Linux":
-            res = subprocess.run(
-                ["iptables", "-I", "INPUT", "-s", ip, "-j", "DROP"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
-            if res.returncode == 0:
-                return True, f"BLOCKED via Linux iptables ({ip})"
-            return False, f"iptables error: {res.stderr.decode().strip()}"
+    def unblock_ip(self, ip: str) -> tuple[bool, str]:
+        if ip not in self.blocked_ips:
+            return False, "Not in active blocklist"
+        if not self.dry_run:
+            self._os_unblock(ip)
+        del self.blocked_ips[ip]
+        self._save_state()
+        return True, f"Unblocked {ip}"
 
-        return False, f"Unsupported OS: {self.system}"
+    def expire_blocks(self, now: float | None = None) -> list[str]:
+        """Automatically unblock IPs whose TTL has expired."""
+        now = now if now is not None else time.time()
+        expired = [ip for ip, exp_ts in list(self.blocked_ips.items()) if exp_ts <= now]
+        for ip in expired:
+            if not self.dry_run:
+                self._os_unblock(ip)
+            del self.blocked_ips[ip]
+        if expired:
+            self._save_state()
+        return expired
 
-    @classmethod
-    def flush_all_blocks(cls) -> str:
-        """Remove all firewall rules added by NetSentinel."""
+    def _os_block(self, ip: str) -> tuple[bool, str]:
+        try:
+            if self.system == "Darwin":
+                subprocess.run(
+                    ["pfctl", "-t", "netsentinel_block", "-T", "add", ip],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            elif self.system == "Linux":
+                subprocess.run(
+                    ["iptables", "-I", "INPUT", "-s", ip, "-j", "DROP"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                return False, f"Unsupported OS: {self.system}"
+            return True, "OK"
+        except Exception as e:
+            return False, f"Firewall error: {e}"
+
+    def _os_unblock(self, ip: str) -> None:
+        try:
+            if self.system == "Darwin":
+                subprocess.run(
+                    ["pfctl", "-t", "netsentinel_block", "-T", "delete", ip],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            elif self.system == "Linux":
+                subprocess.run(
+                    ["iptables", "-D", "INPUT", "-s", ip, "-j", "DROP"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+
+    @staticmethod
+    def flush_all_blocks(state_path: str = "logs/blocked_ips.json") -> str:
         system = platform.system()
-        if system == "Darwin":
-            subprocess.run(["pfctl", "-a", cls.ANCHOR_NAME, "-F", "all"], check=False)
-            return f"Flushed all macOS pfctl rules in anchor '{cls.ANCHOR_NAME}'."
-        if system == "Linux":
-            subprocess.run(["iptables", "-F", "INPUT"], check=False)
-            return "Flushed Linux iptables INPUT chain."
-        return "Unsupported OS."
+        try:
+            if system == "Darwin":
+                subprocess.run(
+                    ["pfctl", "-t", "netsentinel_block", "-T", "flush"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            elif system == "Linux":
+                subprocess.run(["iptables", "-F", "INPUT"], check=False)
+            if state_path and os.path.exists(state_path):
+                os.remove(state_path)
+            return "All NetSentinel firewall blocks flushed."
+        except Exception as e:
+            return f"Flush error: {e}"

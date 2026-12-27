@@ -94,3 +94,35 @@ def test_ml_engine_xai():
         assert is_anom
         assert isinstance(score, float)
         assert len(xai) > 0
+
+
+def test_ips_ttl_and_whitelist():
+    from netsentinel.ips import ActiveDefenseIPS
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = os.path.join(tmp, "blocked.json")
+        ips = ActiveDefenseIPS(enabled=True, block_ttl_sec=60, state_path=state_file, dry_run=True)
+
+        ok_wl, msg_wl = ips.block_ip("127.0.0.1", now=1000.0)
+        assert not ok_wl and "Whitelisted" in msg_wl
+
+        ok_blk, _ = ips.block_ip("203.0.113.10", now=1000.0)
+        assert ok_blk and "203.0.113.10" in ips.blocked_ips
+
+        assert ips.expire_blocks(now=1030.0) == []
+        expired = ips.expire_blocks(now=1061.0)
+        assert expired == ["203.0.113.10"]
+        assert "203.0.113.10" not in ips.blocked_ips
+
+
+def test_ips_circuit_breaker():
+    from netsentinel.ips import ActiveDefenseIPS
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = os.path.join(tmp, "blocked.json")
+        ips = ActiveDefenseIPS(enabled=True, max_blocks_per_hour=3, state_path=state_file, dry_run=True)
+
+        for i in range(3):
+            ok, _ = ips.block_ip(f"198.51.100.{i + 1}", now=2000.0 + i)
+            assert ok
+
+        ok_trip, msg_trip = ips.block_ip("198.51.100.99", now=2010.0)
+        assert not ok_trip and "CIRCUIT BREAKER" in msg_trip
