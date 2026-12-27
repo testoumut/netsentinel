@@ -1,5 +1,4 @@
 import argparse
-import os
 import signal
 import subprocess
 import sys
@@ -35,15 +34,24 @@ def main():
     web_proc = subprocess.Popen(web_cmd)
     daemon_proc = subprocess.Popen(daemon_cmd)
 
+    shutdown_started = False
+
     def shutdown(signum, frame):
+        nonlocal shutdown_started
+        if shutdown_started:
+            return
+        shutdown_started = True
         console.print("\n[bold cyan][*] Shutting down NetSentinel (Daemon + Web)...[/bold cyan]")
         for proc in (daemon_proc, web_proc):
             if proc.poll() is None:
                 proc.terminate()
-        time.sleep(0.5)
         for proc in (daemon_proc, web_proc):
             if proc.poll() is None:
-                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
         sys.exit(0)
 
     signal.signal(signal.SIGINT, shutdown)

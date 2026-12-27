@@ -26,7 +26,7 @@ from netsentinel.modern_threats import (
     LateralMovementTracker,
     DHCPMonitor,
 )
-from netsentinel.ips import ActiveDefenseIPS, drain_ips_commands
+from netsentinel.ips import ActiveDefenseIPS, drain_ips_commands, enqueue_ips_command
 from netsentinel.forensics import PacketFlightRecorder
 from netsentinel.siem import SIEMExporter
 from netsentinel.correlation import AgentKillChainTracker, DistributedAttackTracker
@@ -76,7 +76,7 @@ def send_desktop_notification(title: str, message: str) -> None:
 
 
 def log_alert(log_path: str, alert: dict) -> None:
-    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(alert) + "\n")
 
@@ -115,6 +115,7 @@ def print_alert_row(alert: dict) -> None:
 def run_calibration(interface: str, duration_sec: int, slice_sec: int = 5) -> None:
     """Capture live normal LAN traffic and calibrate the Isolation Forest model."""
     signal.signal(signal.SIGINT, _handle_sigint)
+    signal.signal(signal.SIGTERM, _handle_sigint)
     console.print(
         f"[bold cyan][*] Starting ML Calibration[/bold cyan] | Interface: {interface} | Duration: {duration_sec}s"
     )
@@ -185,7 +186,12 @@ def run_daemon(
     flood_tracker = FloodTracker(window_sec=5.0, syn_threshold=80, udp_threshold=120)
     brute_tracker = BruteForceTracker(window_sec=30.0, threshold=12)
     lateral_tracker = LateralMovementTracker(window_sec=60.0, host_threshold=4)
-    dhcp_monitor = DHCPMonitor(starvation_window=10.0, starvation_threshold=15)
+    cfg = load_config()
+    dhcp_monitor = DHCPMonitor(
+        starvation_window=10.0,
+        starvation_threshold=15,
+        trusted_servers=set(cfg.get("trusted_dhcp_servers", [])),
+    )
     ips = ActiveDefenseIPS(enabled=auto_block)
     recorder = PacketFlightRecorder(max_packets=300, evidence_dir="logs/evidence")
     siem = SIEMExporter(cef_log_path=cef_path, syslog_host=syslog_host, syslog_port=syslog_port)
@@ -243,6 +249,29 @@ def run_daemon(
     worker_thread = threading.Thread(target=_alert_worker, daemon=True)
     worker_thread.start()
 
+    ips_queue: queue.Queue = queue.Queue(maxsize=200)
+    ips_pending: set[str] = set()
+    ips_pending_lock = threading.Lock()
+
+    def _ips_worker():
+        while not (STOP_EVENT.is_set() and ips_queue.empty()):
+            try:
+                target_ip = ips_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                _, msg = ips.block_ip(target_ip)
+                console.print(f"[cyan][*] Async IPS ({target_ip}): {msg}[/cyan]")
+            except Exception as exc:
+                console.print(f"[red][!] IPS worker error (isolated): {exc}[/red]")
+            finally:
+                with ips_pending_lock:
+                    ips_pending.discard(target_ip)
+                ips_queue.task_done()
+
+    ips_worker_thread = threading.Thread(target=_ips_worker, daemon=True)
+    ips_worker_thread.start()
+
     def emit_alert(
         src_ip: str,
         severity: str,
@@ -253,16 +282,34 @@ def run_daemon(
         os_override: str | None = None,
     ):
         now_ts = time.time()
-        if now_ts - alert_cooldown.get(cooldown_key, 0) < cooldown_sec:
+        if now_ts < alert_cooldown.get(cooldown_key, 0):
             return
         if len(alert_cooldown) > 10000:
-            alert_cooldown.clear()
-        alert_cooldown[cooldown_key] = now_ts
+            for _k, _exp in list(alert_cooldown.items()):
+                if _exp <= now_ts:
+                    alert_cooldown.pop(_k, None)
+            if len(alert_cooldown) >= 10000:
+                for _k in list(alert_cooldown)[:2500]:
+                    alert_cooldown.pop(_k, None)
+        alert_cooldown[cooldown_key] = now_ts + cooldown_sec
 
         action = "ALERT ONLY"
         if auto_block and severity in ("HIGH", "CRITICAL") and mitre not in SPOOFABLE_MITRE:
-            blocked, msg = ips.block_ip(src_ip)
-            action = "BLOCKED (IPS)" if blocked else msg
+            with ips_pending_lock:
+                already_queued = src_ip in ips_pending
+                if not already_queued:
+                    ips_pending.add(src_ip)
+            if already_queued:
+                action = "BLOCK_PENDING (IPS)"
+            else:
+                try:
+                    ips_queue.put_nowait(src_ip)
+                    action = "BLOCK_QUEUED (IPS)"
+                except queue.Full:
+                    with ips_pending_lock:
+                        ips_pending.discard(src_ip)
+                    enqueue_ips_command("block", src_ip)
+                    action = "BLOCK_SPILLED_TO_DISK (IPS)"
 
         mac = ip_macs.get(src_ip, "Unknown")
         try:
@@ -290,17 +337,18 @@ def run_daemon(
             src_ip = pkt[ARP].psrc
             src_mac = pkt[ARP].hwsrc
             _cap_map(ip_macs); ip_macs[src_ip] = src_mac
-            if src_ip in arp_table and _cap_map(arp_table); arp_table[src_ip] != src_mac:
+            if src_ip in arp_table and arp_table[src_ip] != src_mac:
                 emit_alert(
                     src_ip,
                     "CRITICAL",
                     "T1557.002",
-                    f"ARP Spoofing / MITM: {src_ip} changed MAC {_cap_map(arp_table); arp_table[src_ip]} -> {src_mac}",
+                    f"ARP Spoofing / MITM: {src_ip} changed MAC {arp_table[src_ip]} -> {src_mac}",
                     cooldown_key=f"arp:{src_ip}",
                     cooldown_sec=15,
                     os_override="N/A (Layer 2)",
                 )
-            _cap_map(arp_table); arp_table[src_ip] = src_mac
+            _cap_map(arp_table)
+            arp_table[src_ip] = src_mac
 
         # 2. Instant Rogue DHCP / DHCP Starvation Check (T1557)
         if pkt.haslayer(DHCP) and pkt.haslayer(Ether):
@@ -497,7 +545,11 @@ def run_daemon(
     if db_buffer:
         state.record_events(db_buffer)
         db_buffer.clear()
-    alert_queue.join()
+    STOP_EVENT.set()
+    ips_worker_thread.join(timeout=5)
+    worker_thread.join(timeout=5)
+    if hasattr(state, "close"):
+        state.close()
 
 
 def main():

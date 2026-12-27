@@ -159,24 +159,27 @@ class ActiveDefenseIPS:
         if ip not in self.blocked_ips:
             return False, "Not in active blocklist"
         if not self.dry_run:
-            self._os_unblock(ip)
+            ok_unblock, err = self._os_unblock(ip)
+            if not ok_unblock:
+                return False, f"Firewall unblock failed: {err}"
         del self.blocked_ips[ip]
         self._save_state()
         return True, f"Unblocked {ip}"
 
     def expire_blocks(self, now: float | None = None) -> list[str]:
-        """Automatically unblock IPs whose TTL has expired."""
-        self._load_state()
-        now = now if now is not None else time.time()
-        expired = [ip for ip, exp_ts in list(self.blocked_ips.items()) if exp_ts <= now]
+        now = time.time() if now is None else now
+        expired = [ip for ip, exp in list(self.blocked_ips.items()) if now >= exp]
+        unblocked: list[str] = []
         for ip in expired:
             if not self.dry_run:
-                self._os_unblock(ip)
-            del self.blocked_ips[ip]
-        if expired:
+                ok_unblock, _ = self._os_unblock(ip)
+                if not ok_unblock:
+                    continue
+            self.blocked_ips.pop(ip, None)
+            unblocked.append(ip)
+        if unblocked:
             self._save_state()
-        return expired
-
+        return unblocked
     def _os_block(self, ip: str) -> tuple[bool, str]:
         try:
             if self.system == "Darwin":
@@ -253,24 +256,10 @@ def enqueue_ips_command(action: str, ip: str | None = None, cmd_path: str = "log
         f.write(json.dumps({"action": action, "ip": ip, "ts": time.time()}) + "\n")
 
 
-def drain_ips_commands(ips: ActiveDefenseIPS, cmd_path: str = "logs/ips_commands.jsonl") -> list[tuple[str, str]]:
-    """Atomically claim and execute queued IPS commands inside the Daemon."""
-    if not os.path.exists(cmd_path):
-        return []
-    proc_path = f"{cmd_path}.processing"
-    try:
-        os.replace(cmd_path, proc_path)
-    except FileNotFoundError:
-        return []
+def _execute_command_file(ips: ActiveDefenseIPS, path: str) -> list[tuple[str, str]]:
     results: list[tuple[str, str]] = []
-    try:
-        with open(proc_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-    finally:
-        try:
-            os.remove(proc_path)
-        except OSError:
-            pass
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
     for line in lines:
         line = line.strip()
         if not line:
@@ -288,4 +277,24 @@ def drain_ips_commands(ips: ActiveDefenseIPS, cmd_path: str = "logs/ips_commands
             msg = ips.flush_all_blocks(state_path=ips.state_path)
             ips.blocked_ips.clear()
             results.append(("ALL", msg))
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return results
+
+
+def drain_ips_commands(ips: ActiveDefenseIPS, cmd_path: str = "logs/ips_commands.jsonl") -> list[tuple[str, str]]:
+    """Atomically claim and execute queued IPS commands with crash recovery (idempotent ops)."""
+    results: list[tuple[str, str]] = []
+    proc_path = f"{cmd_path}.processing"
+    if os.path.exists(proc_path):
+        results.extend(_execute_command_file(ips, proc_path))
+    if not os.path.exists(cmd_path):
+        return results
+    try:
+        os.replace(cmd_path, proc_path)
+    except FileNotFoundError:
+        return results
+    results.extend(_execute_command_file(ips, proc_path))
     return results

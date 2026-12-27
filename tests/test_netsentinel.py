@@ -326,3 +326,44 @@ def test_flow_idle_timeout_and_inbound_direction():
     assert rec1.bytes_out == 400
     rec2, _ = ft.update("10.0.0.5", "198.51.100.30", 51000, 443, "TCP", 200, 1100.0)
     assert rec2.bytes_out == 200
+
+
+def test_flow_reverse_first_packet_still_detects_outbound_exfiltration():
+    from netsentinel.flows import FlowTable
+
+    ft = FlowTable(exfil_bytes_threshold=1000, exfil_ratio_threshold=5.0)
+    rec1, alerts1 = ft.update("198.51.100.20", "10.0.0.5", 443, 52000, "TCP", 50, 1000.0)
+    assert not alerts1 and rec1.bytes_in == 50 and rec1.bytes_out == 0
+
+    rec2, alerts2 = ft.update("10.0.0.5", "198.51.100.20", 52000, 443, "TCP", 1500, 1000.5)
+    assert rec2.bytes_out == 1500 and rec2.bytes_in == 50
+    assert len(alerts2) == 1 and alerts2[0][1] == "T1567"
+
+
+def test_ips_failed_unblock_preserves_state():
+    from netsentinel.ips import ActiveDefenseIPS
+
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = os.path.join(tmp, "blocked.json")
+        ips = ActiveDefenseIPS(enabled=True, block_ttl_sec=10, state_path=state_file, dry_run=True)
+        ips.block_ip("203.0.113.55", now=1000.0)
+        ips.dry_run = False
+        ips._os_unblock = lambda ip: (False, "simulated pfctl failure")
+        assert ips.expire_blocks(now=2000.0) == []
+        assert "203.0.113.55" in ips.blocked_ips
+
+
+def test_ips_drain_recovers_unfinished_processing_file():
+    from netsentinel.ips import ActiveDefenseIPS, enqueue_ips_command, drain_ips_commands
+
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = os.path.join(tmp, "blocked.json")
+        cmd_file = os.path.join(tmp, "ips_commands.jsonl")
+        proc_file = f"{cmd_file}.processing"
+        ips = ActiveDefenseIPS(enabled=True, max_blocks_per_hour=5, state_path=state_file, dry_run=True)
+        enqueue_ips_command("block", "203.0.113.10", cmd_path=proc_file)
+        enqueue_ips_command("block", "203.0.113.11", cmd_path=cmd_file)
+        results = drain_ips_commands(ips, cmd_path=cmd_file)
+        assert len(results) == 2
+        assert "203.0.113.10" in ips.blocked_ips and "203.0.113.11" in ips.blocked_ips
+        assert not os.path.exists(proc_file)

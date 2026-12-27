@@ -183,19 +183,28 @@ class FlowTable:
 
         if key not in self.flows:
             if len(self.flows) >= self.max_flows:
-                for old_k in list(self.flows.keys())[: self.max_flows // 4]:
-                    self.flows.pop(old_k, None)
+                for old_k, old_rec in list(self.flows.items()):
+                    if (ts - old_rec.last_ts) > self.idle_timeout_sec:
+                        self.flows.pop(old_k, None)
+                if len(self.flows) >= self.max_flows:
+                    for old_k in list(self.flows.keys())[: max(1, self.max_flows // 4)]:
+                        self.flows.pop(old_k, None)
+            if not _is_private_ip(src_ip) and _is_private_ip(dst_ip):
+                f_src_ip, f_dst_ip, f_sport, f_dport = dst_ip, src_ip, dport, sport
+            else:
+                f_src_ip, f_dst_ip, f_sport, f_dport = src_ip, dst_ip, sport, dport
             self.flows[key] = FlowRecord(
-                src_ip=src_ip,
-                dst_ip=dst_ip,
-                src_port=sport,
-                dst_port=dport,
+                src_ip=f_src_ip,
+                dst_ip=f_dst_ip,
+                src_port=f_sport,
+                dst_port=f_dport,
                 proto=proto,
                 start_ts=ts,
                 last_ts=ts,
             )
 
-        rec = self.flows[key]
+        rec = self.flows.pop(key)
+        self.flows[key] = rec
         rec.last_ts = ts
         if src_ip == rec.src_ip and sport == rec.src_port:
             rec.bytes_out += length
