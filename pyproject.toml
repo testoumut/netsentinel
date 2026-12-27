@@ -1,24 +1,31 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "netsentinel"
-version = "2.0.0"
-description = "Hybrid Rule-Based, ARP/MITM, and ML Network Anomaly Detector"
+version = "15.2.0"
+description = "Real-time NDR/IPS engine with MITRE ATT&CK mapping, XAI, Forensics PCAP, and SIEM CEF export"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "scapy",
-    "pandas",
-    "scikit-learn",
     "rich",
-    "networkx",
-    "matplotlib",
+    "scikit-learn",
+    "joblib",
+    "numpy",
+    "pandas",
+    "fastapi",
+    "uvicorn",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest"]
+
 [project.scripts]
-netsentinel = "netsentinel.cli:main"
+netsentinel = "netsentinel.run:main"
+netsentinel-daemon = "netsentinel.daemon:main"
+netsentinel-web = "netsentinel.web:main"
 
 [tool.setuptools.packages.find]
 include = ["netsentinel*"]

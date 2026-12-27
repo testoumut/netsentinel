@@ -46,3 +46,7 @@ Open `http://127.0.0.1:8000` in your browser.
 
     ./venv/bin/pytest -v
     ./venv/bin/python benchmarks/run_benchmark.py --synthetic
+
+## Live Red-Team Validation
+
+See [docs/LIVE_VALIDATION.md](docs/LIVE_VALIDATION.md) for live Kali Linux validation results, SIEM CEF samples, and engineering notes.

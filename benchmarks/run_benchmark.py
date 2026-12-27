@@ -125,7 +125,13 @@ def evaluate_predictions(name: str, y_true: np.ndarray, y_pred: np.ndarray, scor
 def run_benchmark(X_df: pd.DataFrame, y: np.ndarray, dataset_name: str, report_path: str) -> None:
     X_all = X_df.to_numpy(dtype=np.float64)
     idx = np.arange(len(y))
-    train_idx, test_idx = train_test_split(idx, test_size=0.30, random_state=42, stratify=y)
+    split_point = int(len(y) * 0.70)
+    if len(np.unique(y[:split_point])) == 2 and len(np.unique(y[split_point:])) == 2:
+        train_idx, test_idx = idx[:split_point], idx[split_point:]
+        split_desc = "70% Train / 30% Test (Chronological / Time-Ordered — prevents same-session leakage)"
+    else:
+        train_idx, test_idx = train_test_split(idx, test_size=0.30, random_state=42, stratify=y)
+        split_desc = "70% Train / 30% Test (Stratified fallback — single-class chronological window)" 
 
     X_train, X_test = X_all[train_idx], X_all[test_idx]
     y_train, y_test = y[train_idx], y[test_idx]
@@ -223,7 +229,7 @@ def run_benchmark(X_df: pd.DataFrame, y: np.ndarray, dataset_name: str, report_p
         "",
         f"- **Dataset:** `{dataset_name}`",
         f"- **Total Flows:** {len(y):,} (Benign: {int((y == 0).sum()):,}, Attack: {int((y == 1).sum()):,})",
-        f"- **Split:** 70% Train / 30% Test (Stratified, scalers fit on training split only)",
+        f"- **Split:** {split_desc}",
         "",
         "| Model | Precision | Recall | F1-Score | ROC-AUC | FPR | Latency (ms / 1k flows) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
