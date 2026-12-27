@@ -1,15 +1,16 @@
+import math
+import statistics
+from collections import Counter, defaultdict, deque
+
+
+
 MAX_TRACKED_KEYS = 5000
 
 
 def _cap_dict(d: dict, max_keys: int = MAX_TRACKED_KEYS) -> None:
-    if len(d) > max_keys:
+    if len(d) >= max_keys:
         for k in list(d.keys())[: max_keys // 4]:
             d.pop(k, None)
-
-
-import math
-import statistics
-from collections import Counter, defaultdict, deque
 
 
 def shannon_entropy(data: str | bytes) -> float:
@@ -61,6 +62,7 @@ class C2BeaconTracker:
 
     def record_and_check(self, src_ip: str, dst_ip: str, ts: float) -> tuple[bool, str]:
         key = (src_ip, dst_ip)
+        _cap_dict(self.history)
         times = self.history[key]
 
         if times and (ts - times[-1]) < 0.5:
@@ -95,6 +97,7 @@ class FloodTracker:
 
     def record_and_check(self, src_ip: str, proto: str, dport: int, ts: float) -> tuple[bool, str]:
         key = (src_ip, proto, dport)
+        _cap_dict(self.events)
         q = self.events[key]
         q.append(ts)
 
@@ -125,6 +128,7 @@ class BruteForceTracker:
             return False, ""
 
         key = (src_ip, dport)
+        _cap_dict(self.events)
         q = self.events[key]
         q.append(ts)
 
@@ -170,7 +174,7 @@ class LateralMovementTracker:
 
 
 class DHCPMonitor:
-    """Detects Rogue DHCP servers (with optional explicit allowlist) and DHCP Starvation."""
+    """Detects Rogue DHCP servers (MAC+IP validation & allowlist) and DHCP Starvation."""
 
     def __init__(
         self,
@@ -181,24 +185,31 @@ class DHCPMonitor:
     ):
         self.starvation_threshold = starvation_threshold
         self.window_sec = starvation_window if starvation_window is not None else window_sec
-        self.trusted_servers: set[str] = set(trusted_servers or [])
-        self.known_servers: set[str] = set(self.trusted_servers)
+        self.trusted_servers: set[str] = {s.lower() for s in (trusted_servers or [])}
+        self.known_servers: dict[str, str] = {}  # server_ip -> server_mac
         self.discover_events: deque[float] = deque()
 
-    def record_offer(self, server_ip: str) -> tuple[bool, str]:
+    def record_server_reply(self, server_mac: str, server_ip: str) -> tuple[bool, str]:
+        mac_l = (server_mac or "unknown").lower()
+        ip_l = (server_ip or "").lower()
+
         if self.trusted_servers:
-            if server_ip not in self.trusted_servers:
-                return True, f"Unauthorized Rogue DHCP Server {server_ip} (allowed: {sorted(self.trusted_servers)})"
+            if ip_l not in self.trusted_servers and mac_l not in self.trusted_servers and f"{mac_l}@{ip_l}" not in self.trusted_servers:
+                return True, f"Unauthorized Rogue DHCP Server {server_ip} ({server_mac})"
             return False, ""
+
         if not self.known_servers:
-            self.known_servers.add(server_ip)
+            self.known_servers[ip_l] = mac_l
             return False, ""
-        if server_ip not in self.known_servers:
-            return True, f"Rogue DHCP Server detected: {server_ip} (known: {sorted(self.known_servers)})"
+
+        if ip_l not in self.known_servers:
+            return True, f"Rogue DHCP Server detected: {server_ip} ({server_mac})"
+        if self.known_servers[ip_l] != mac_l:
+            return True, f"Rogue DHCP Server spoofing {server_ip}: MAC changed {self.known_servers[ip_l]} -> {server_mac}"
         return False, ""
 
-    def record_server_reply(self, server_mac: str, server_ip: str) -> tuple[bool, str]:
-        return self.record_offer(server_ip)
+    def record_offer(self, server_ip: str, server_mac: str = "unknown") -> tuple[bool, str]:
+        return self.record_server_reply(server_mac, server_ip)
 
     def record_discover(self, ts: float) -> tuple[bool, str]:
         self.discover_events.append(ts)

@@ -170,7 +170,7 @@ def test_agent_kill_chain_correlation():
     ok2, _ = tracker.record_alert("192.168.1.188", "T1110", 1008.0)
     ok3, reason = tracker.record_alert("192.168.1.188", "T1095", 1015.0)
     assert not ok1 and not ok2
-    assert ok3 and "Autonomous Agent" in reason and "T1046" in reason and "T1095" in reason
+    assert ok3 and "Multi-Stage Kill-Chain" in reason and "T1046" in reason and "T1095" in reason
 
 
 def test_distributed_attack_correlation():
@@ -179,7 +179,7 @@ def test_distributed_attack_correlation():
     triggered = False
     for i in range(25):
         src = f"203.0.113.{(i % 5) + 1}"
-        ok, reason = tracker.record_and_check(src, 80, 2000.0 + i * 0.1)
+        ok, reason = tracker.record_and_check(src, "192.168.1.10", 80, 2000.0 + i * 0.1)
         if ok:
             triggered = True
             assert "Distributed Multi-Source" in reason
@@ -239,3 +239,29 @@ def test_bidirectional_flow_exfiltration():
     rec, alerts = ft.update("10.0.0.5", "198.51.100.8", 40000, 443, "TCP", 1200, 1000.2)
     assert rec.bytes_out == 1300 and rec.bytes_in == 50
     assert len(alerts) == 1 and alerts[0][1] == "T1567"
+
+
+def test_flood_tracker_memory_is_bounded():
+    from netsentinel.modern_threats import FloodTracker, MAX_TRACKED_KEYS
+    tracker = FloodTracker(syn_threshold=100)
+    for i in range(MAX_TRACKED_KEYS + 1000):
+        tracker.record_and_check(f"10.{(i >> 16) & 255}.{(i >> 8) & 255}.{i & 255}", "SYN", 80, 1000.0)
+    syn_map = getattr(tracker, "syn_events", getattr(tracker, "events", {}))
+    assert len(syn_map) <= MAX_TRACKED_KEYS
+
+
+def test_distributed_tracker_ignores_normal_web_browsing():
+    from netsentinel.correlation import DistributedAttackTracker
+    tracker = DistributedAttackTracker(window_sec=15.0, min_sources=5, min_total_pkts=25)
+    for i in range(30):
+        ok, _ = tracker.record_and_check(f"192.168.1.{(i % 6) + 10}", f"93.184.216.{i}", 443, 3000.0 + i * 0.1)
+        assert not ok
+
+
+def test_dhcp_catches_spoofed_ip_with_different_mac():
+    from netsentinel.modern_threats import DHCPMonitor
+    mon = DHCPMonitor()
+    ok1, _ = mon.record_server_reply("aa:bb:cc:dd:ee:01", "192.168.1.1")
+    ok2, reason = mon.record_server_reply("de:ad:be:ef:00:01", "192.168.1.1")
+    assert not ok1
+    assert ok2 and "spoofing" in reason
