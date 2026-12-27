@@ -154,8 +154,11 @@ def test_web_api_requires_auth():
     res_bad_auth = client.post("/api/block/203.0.113.5", headers={"X-API-Key": "wrong-token"})
     assert res_bad_auth.status_code == 401
 
-    res_health = client.get("/api/alerts")
-    assert res_health.status_code == 200
+    res_alerts_no_auth = client.get("/api/alerts")
+    assert res_alerts_no_auth.status_code == 401
+
+    res_alerts_ok = client.get("/api/alerts", headers={"X-API-Key": API_TOKEN})
+    assert res_alerts_ok.status_code == 200
     assert len(API_TOKEN) >= 16
 
 

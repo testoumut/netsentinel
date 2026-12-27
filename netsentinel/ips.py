@@ -113,6 +113,7 @@ class ActiveDefenseIPS:
 
     def expire_blocks(self, now: float | None = None) -> list[str]:
         """Automatically unblock IPs whose TTL has expired."""
+        self._load_state()
         now = now if now is not None else time.time()
         expired = [ip for ip, exp_ts in list(self.blocked_ips.items()) if exp_ts <= now]
         for ip in expired:

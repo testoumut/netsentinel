@@ -1,12 +1,14 @@
 import json
 import os
 import secrets
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 import uvicorn
 from netsentinel.ips import ActiveDefenseIPS
 
 app = FastAPI(title="NetSentinel")
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
 ALERTS_PATH = "logs/alerts.jsonl"
 EVIDENCE_DIR = os.path.abspath("logs/evidence")
@@ -35,12 +37,14 @@ def load_alerts(limit: int = 300) -> list[dict]:
 
 
 @app.get("/api/alerts")
-def get_alerts():
+def get_alerts(x_api_key: str | None = Header(default=None)):
+    require_auth(x_api_key)
     return {"alerts": load_alerts()}
 
 
 @app.get("/api/evidence/{filename}")
-def download_evidence(filename: str):
+def download_evidence(filename: str, x_api_key: str | None = Header(default=None), token: str | None = Query(default=None)):
+    require_auth(x_api_key or token)
     safe_name = os.path.basename(filename)
     if not safe_name.endswith(".pcap"):
         raise HTTPException(status_code=400, detail="Only .pcap files are allowed.")
@@ -434,7 +438,7 @@ function renderDetail() {
         <tr><td class="k">Evidence</td><td class="v">${escapeHtml(pcapPath || "none")}</td></tr>
       </table>
       <div class="actions">
-        ${pcapName ? `<a class="btn" href="/api/evidence/${encodeURIComponent(pcapName)}" download>Download PCAP</a>` : ''}
+        ${pcapName ? `<a class="btn" href="/api/evidence/${encodeURIComponent(pcapName)}?token=${encodeURIComponent(getToken())}" download>Download PCAP</a>` : ''}
         <button class="btn btn-danger" onclick="blockSource('${escapeHtml(a.source || '')}')">Block ${escapeHtml(a.source || '')}</button>
       </div>
     </div>
@@ -449,7 +453,8 @@ function selectRow(idx) {
 
 async function fetchAlerts() {
   try {
-    const res = await fetch("/api/alerts");
+    const res = await fetch("/api/alerts", { headers: { "X-API-Key": getToken() } });
+    if (res.status === 401) { sessionStorage.removeItem("ns_token"); document.getElementById("statusSync").textContent = "auth required"; return; }
     const data = await res.json();
     rawAlerts = data.alerts || [];
     const crit = rawAlerts.filter(a => a.severity === "CRITICAL" || a.severity === "HIGH").length;

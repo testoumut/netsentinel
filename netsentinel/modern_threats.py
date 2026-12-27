@@ -1,3 +1,12 @@
+MAX_TRACKED_KEYS = 5000
+
+
+def _cap_dict(d: dict, max_keys: int = MAX_TRACKED_KEYS) -> None:
+    if len(d) > max_keys:
+        for k in list(d.keys())[: max_keys // 4]:
+            d.pop(k, None)
+
+
 import math
 import statistics
 from collections import Counter, defaultdict, deque
