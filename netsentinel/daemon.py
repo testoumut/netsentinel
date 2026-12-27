@@ -1,3 +1,4 @@
+from netsentinel import __version__
 import argparse
 import json
 import os
@@ -75,7 +76,7 @@ def log_alert(log_path: str, alert: dict) -> None:
 
 
 def print_alert_row(alert: dict) -> None:
-    table = Table(title="NetSentinel v14.0 Real-Time IDS/IPS Alert", header_style="bold")
+    table = Table(title=f"NetSentinel v{__version__} Real-Time IDS/IPS Alert", header_style="bold")
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
     table.add_column("MITRE")
@@ -200,6 +201,7 @@ def run_daemon(
     db_buffer = []
     last_tick = time.time()
     alert_queue: queue.Queue = queue.Queue(maxsize=500)
+    dropped_alerts = 0
 
     def _alert_worker():
         while not (STOP_EVENT.is_set() and alert_queue.empty()):
@@ -258,12 +260,14 @@ def run_daemon(
 
         mac = ip_macs.get(src_ip, "Unknown")
         try:
-            alert_queue.put_nowait((
+            alert_queue.put((
                 src_ip, severity, mitre, reason, action, mac,
                 ip_ttls.get(src_ip), os_override, severity in ("HIGH", "CRITICAL")
-            ))
+            ), timeout=0.05)
         except queue.Full:
-            console.print("[yellow][!] Alert queue full: alert dropped[/yellow]")
+            nonlocal dropped_alerts
+            dropped_alerts += 1
+            console.print(f"[yellow][!] Alert queue overflow (dropped={dropped_alerts})[/yellow]")
 
         if mitre != "KILL-CHAIN":
             is_chain, chain_reason = killchain_tracker.record_alert(src_ip, mitre, now_ts)
@@ -478,11 +482,12 @@ def run_daemon(
             win_xmas.clear()
 
     mode_str = "[bold red]IPS ACTIVE (Auto-Block ON)[/bold red]" if auto_block else "[bold green]IDS (Monitor Only)[/bold green]"
-    console.print(f"[bold green][*] NetSentinel v14.0 started[/bold green] | Interface: {interface} | Mode: {mode_str} | Forensics + SIEM CEF Active")
+    console.print(f"[bold green][*] NetSentinel v{__version__} started[/bold green] | Interface: {interface} | Mode: {mode_str} | Forensics + SIEM CEF Active")
     console.print(f"[*] Whitelisted IPs: {', '.join(sorted(ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} | CEF: {cef_path} (Press Ctrl+C to stop)")
 
-    sniff(iface=interface, prn=on_packet, store=False, stop_filter=lambda _: STOP_EVENT.is_set())
+    while not STOP_EVENT.is_set():
+        sniff(iface=interface, prn=on_packet, store=False, timeout=2, stop_filter=lambda _: STOP_EVENT.is_set())
     if db_buffer:
         state.record_events(db_buffer)
         db_buffer.clear()
@@ -490,7 +495,7 @@ def run_daemon(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v14.0 Real-Time Streaming IDS/IPS + Forensics + SIEM CEF")
+    parser = argparse.ArgumentParser(description=f"NetSentinel v{__version__} Real-Time Streaming IDS/IPS + Forensics + SIEM CEF")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
     parser.add_argument("--window", type=int, default=10, help="ML/SQLite tick interval in seconds")
     parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds")

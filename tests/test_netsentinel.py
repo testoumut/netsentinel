@@ -285,3 +285,29 @@ def test_ips_single_authority_command_queue():
         assert "BLOCKED" in results[1][1]
         assert "CIRCUIT BREAKER" in results[2][1]
         assert "203.0.113.1" in ips.blocked_ips and "203.0.113.3" not in ips.blocked_ips
+
+
+def test_circuit_breaker_persists_across_restart():
+    from netsentinel.ips import ActiveDefenseIPS
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = os.path.join(tmp, "blocked.json")
+        ips1 = ActiveDefenseIPS(enabled=True, max_blocks_per_hour=2, state_path=state_file, dry_run=True)
+        ok1, _ = ips1.block_ip("198.51.100.1", now=9000.0)
+        ok2, _ = ips1.block_ip("198.51.100.2", now=9005.0)
+        assert ok1 and ok2
+
+        # Restart with fresh instance -> circuit breaker limit (2/hr) must still hold
+        ips2 = ActiveDefenseIPS(enabled=True, max_blocks_per_hour=2, state_path=state_file, dry_run=True)
+        ok3, msg3 = ips2.block_ip("198.51.100.3", now=9010.0)
+        assert not ok3 and "CIRCUIT BREAKER" in msg3
+
+
+def test_single_version_source_and_gateway_helper():
+    from netsentinel import __version__
+    from netsentinel.ips import detect_default_gateway
+    from netsentinel.web import app
+
+    assert __version__ == "0.3.4"
+    assert app.version == __version__
+    gw = detect_default_gateway()
+    assert gw is None or isinstance(gw, str)

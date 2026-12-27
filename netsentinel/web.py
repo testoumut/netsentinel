@@ -1,3 +1,4 @@
+from netsentinel import __version__
 import json
 import os
 import secrets
@@ -7,7 +8,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 import uvicorn
 from netsentinel.ips import enqueue_ips_command
 
-app = FastAPI(title="NetSentinel")
+app = FastAPI(title="NetSentinel", version=__version__)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
 ALERTS_PATH = "logs/alerts.jsonl"

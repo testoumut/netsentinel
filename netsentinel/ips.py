@@ -11,6 +11,26 @@ import time
 logger = logging.getLogger("netsentinel.ips")
 
 
+
+def detect_default_gateway() -> str | None:
+    """Detect the real OS default gateway via route/ip command (no .1 assumption)."""
+    sys_name = platform.system()
+    try:
+        if sys_name == "Darwin":
+            res = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True, timeout=2)
+            for line in res.stdout.splitlines():
+                if "gateway:" in line:
+                    return line.split("gateway:")[1].strip()
+        elif sys_name == "Linux":
+            res = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True, timeout=2)
+            parts = res.stdout.split()
+            if "via" in parts:
+                return parts[parts.index("via") + 1]
+    except Exception:
+        pass
+    return None
+
+
 class ActiveDefenseIPS:
     """OS-level IPS (pfctl/iptables) with TTL auto-unblock, persistent state, and circuit breaker."""
 
@@ -71,17 +91,27 @@ class ActiveDefenseIPS:
         try:
             with open(self.state_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict):
+            if isinstance(data, dict) and "blocked_ips" in data:
+                self.blocked_ips = {k: float(v) for k, v in data.get("blocked_ips", {}).items()}
+                self.block_timestamps = deque(float(t) for t in data.get("block_timestamps", []))
+            elif isinstance(data, dict):
                 self.blocked_ips = {k: float(v) for k, v in data.items()}
-        except Exception:
-            self.blocked_ips = {}
+        except Exception as exc:
+            logger.warning("Failed to load IPS state from %s: %s", self.state_path, exc)
 
     def _save_state(self) -> None:
         if not self.state_path:
             return
-        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
-        with open(self.state_path, "w", encoding="utf-8") as f:
-            json.dump(self.blocked_ips, f, indent=2)
+        try:
+            os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+            payload = {
+                "blocked_ips": self.blocked_ips,
+                "block_timestamps": list(self.block_timestamps),
+            }
+            with open(self.state_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+        except Exception as exc:
+            logger.warning("Failed to save IPS state to %s: %s", self.state_path, exc)
 
     def _is_valid_ip(self, ip: str) -> bool:
         try:
