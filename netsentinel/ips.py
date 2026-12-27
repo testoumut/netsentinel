@@ -133,8 +133,12 @@ class ActiveDefenseIPS:
                     stderr=subprocess.DEVNULL,
                 )
             elif self.system == "Linux":
+                subprocess.run(["iptables", "-N", "NETSENTINEL"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                chk = subprocess.run(["iptables", "-C", "INPUT", "-j", "NETSENTINEL"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if chk.returncode != 0:
+                    subprocess.run(["iptables", "-I", "INPUT", "1", "-j", "NETSENTINEL"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(
-                    ["iptables", "-I", "INPUT", "-s", ip, "-j", "DROP"],
+                    ["iptables", "-I", "NETSENTINEL", "-s", ip, "-j", "DROP"],
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -156,7 +160,7 @@ class ActiveDefenseIPS:
                 )
             elif self.system == "Linux":
                 subprocess.run(
-                    ["iptables", "-D", "INPUT", "-s", ip, "-j", "DROP"],
+                    ["iptables", "-D", "NETSENTINEL", "-s", ip, "-j", "DROP"],
                     check=False,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -176,7 +180,7 @@ class ActiveDefenseIPS:
                     stderr=subprocess.DEVNULL,
                 )
             elif system == "Linux":
-                subprocess.run(["iptables", "-F", "INPUT"], check=False)
+                subprocess.run(["iptables", "-F", "NETSENTINEL"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if state_path and os.path.exists(state_path):
                 os.remove(state_path)
             return "All NetSentinel firewall blocks flushed."

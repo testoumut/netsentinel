@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "netsentinel"
-version = "15.2.0"
+version = "0.2.0"
 description = "Real-time NDR/IPS engine with MITRE ATT&CK mapping, XAI, Forensics PCAP, and SIEM CEF export"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "httpx"]
 
 [project.scripts]
 netsentinel = "netsentinel.run:main"
@@ -29,3 +29,7 @@ netsentinel-web = "netsentinel.web:main"
 
 [tool.setuptools.packages.find]
 include = ["netsentinel*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

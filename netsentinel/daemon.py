@@ -2,6 +2,8 @@ import argparse
 import json
 import os
 import platform
+import queue
+import threading
 import signal
 import socket
 import subprocess
@@ -31,9 +33,12 @@ from netsentinel.correlation import AgentKillChainTracker, DistributedAttackTrac
 console = Console()
 
 
+STOP_EVENT = threading.Event()
+SPOOFABLE_MITRE = {"T1557.002", "T1498", "T1557"}
+
 def _handle_sigint(signum, frame):
-    console.print("\n[bold cyan][*] NetSentinel v14.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
-    os._exit(0)
+    console.print("\n[bold cyan][*] Shutting down NetSentinel cleanly (flushing buffers)...[/bold cyan]")
+    STOP_EVENT.set()
 
 
 def resolve_hostname(ip: str) -> str:
@@ -124,7 +129,7 @@ def run_calibration(interface: str, duration_sec: int, slice_sec: int = 5) -> No
                 ip_ports[src_ip].add(int(pkt[TCP].dport))
                 ip_pkts[src_ip] += 1
                 ip_bytes[src_ip] += len(pkt)
-                if flags == 0x02:
+                if (flags & 0x12) == 0x02:
                     syn_counts[src_ip] += 1
                 elif flags in (0x01, 0x29):
                     stealth_counts[src_ip] += 1
@@ -191,6 +196,39 @@ def run_daemon(
     win_xmas = defaultdict(int)
     db_buffer = []
     last_tick = time.time()
+    alert_queue: queue.Queue = queue.Queue(maxsize=500)
+
+    def _alert_worker():
+        while not (STOP_EVENT.is_set() and alert_queue.empty()):
+            try:
+                item = alert_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                src_ip, severity, mitre, reason, action, mac, ttl_val, os_override, dump_pcap = item
+                evidence_pcap = recorder.dump_evidence(src_ip, mitre) if dump_pcap else None
+                alert = {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "source": src_ip,
+                    "mac": mac,
+                    "vendor": resolve_vendor(mac),
+                    "os_guess": os_override or guess_os_from_ttl(ttl_val),
+                    "hostname": resolve_hostname(src_ip),
+                    "severity": severity,
+                    "mitre": mitre,
+                    "action": action,
+                    "reason": reason,
+                    "evidence_pcap": evidence_pcap,
+                }
+                print_alert_row(alert)
+                log_alert(log_path, alert)
+                siem.export(alert)
+                send_desktop_notification(f"NetSentinel [{severity} | {mitre}]", f"{src_ip}: {reason}")
+            finally:
+                alert_queue.task_done()
+
+    worker_thread = threading.Thread(target=_alert_worker, daemon=True)
+    worker_thread.start()
 
     def emit_alert(
         src_ip: str,
@@ -204,35 +242,23 @@ def run_daemon(
         now_ts = time.time()
         if now_ts - alert_cooldown.get(cooldown_key, 0) < cooldown_sec:
             return
+        if len(alert_cooldown) > 10000:
+            alert_cooldown.clear()
         alert_cooldown[cooldown_key] = now_ts
 
         action = "ALERT ONLY"
-        if auto_block and severity in ("HIGH", "CRITICAL"):
+        if auto_block and severity in ("HIGH", "CRITICAL") and mitre not in SPOOFABLE_MITRE:
             blocked, msg = ips.block_ip(src_ip)
             action = "BLOCKED (IPS)" if blocked else msg
 
-        evidence_pcap = None
-        if severity in ("HIGH", "CRITICAL"):
-            evidence_pcap = recorder.dump_evidence(src_ip, mitre)
-
         mac = ip_macs.get(src_ip, "Unknown")
-        alert = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "source": src_ip,
-            "mac": mac,
-            "vendor": resolve_vendor(mac),
-            "os_guess": os_override or guess_os_from_ttl(ip_ttls.get(src_ip)),
-            "hostname": resolve_hostname(src_ip),
-            "severity": severity,
-            "mitre": mitre,
-            "action": action,
-            "reason": reason,
-            "evidence_pcap": evidence_pcap,
-        }
-        print_alert_row(alert)
-        log_alert(log_path, alert)
-        siem.export(alert)
-        send_desktop_notification(f"NetSentinel [{severity} | {mitre}]", f"{src_ip}: {reason}")
+        try:
+            alert_queue.put_nowait((
+                src_ip, severity, mitre, reason, action, mac,
+                ip_ttls.get(src_ip), os_override, severity in ("HIGH", "CRITICAL")
+            ))
+        except queue.Full:
+            pass
 
         if mitre != "KILL-CHAIN":
             is_chain, chain_reason = killchain_tracker.record_alert(src_ip, mitre, now_ts)
@@ -329,10 +355,10 @@ def run_daemon(
             win_ports[src_ip].add(dport)
             win_pkts[src_ip] += 1
             win_bytes[src_ip] += len(pkt)
-            if flags in (0x02, 0x01, 0x29):
+            if (flags & 0x12) == 0x02 or flags in (0x00, 0x01, 0x29):
                 db_buffer.append((now_ts, src_ip, dport))
 
-            if flags == 0x02:
+            if (flags & 0x12) == 0x02:
                 win_syn[src_ip] += 1
 
                 is_dist, dist_reason = dist_tracker.record_and_check(src_ip, dport, now_ts)
@@ -444,7 +470,11 @@ def run_daemon(
     console.print(f"[*] Whitelisted IPs: {', '.join(sorted(ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} | CEF: {cef_path} (Press Ctrl+C to stop)")
 
-    sniff(iface=interface, prn=on_packet, store=False)
+    sniff(iface=interface, prn=on_packet, store=False, stop_filter=lambda _: STOP_EVENT.is_set())
+    if db_buffer:
+        state.record_events(db_buffer)
+        db_buffer.clear()
+    alert_queue.join()
 
 
 def main():
