@@ -1,0 +1,12 @@
+services:
+  netsentinel:
+    build: .
+    container_name: netsentinel
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    volumes:
+      - ./logs:/app/logs
+    command: ["-i", "eth0"]
+    restart: unless-stopped
