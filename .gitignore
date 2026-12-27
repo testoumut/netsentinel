@@ -8,3 +8,4 @@ report.html
 attack_graph.png
 benchmarks/data/*.csv
 logs/
+data/
