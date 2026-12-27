@@ -88,7 +88,7 @@ class FloodTracker:
     """Detect DoS SYN Flood and UDP Flood bursts targeting a single port (T1498)."""
 
     def __init__(self, window_sec: float = 5.0, syn_threshold: int = 80, udp_threshold: int = 120):
-        self.window_sec = window_sec
+        self.window_sec = starvation_window if starvation_window is not None else window_sec
         self.syn_threshold = syn_threshold
         self.udp_threshold = udp_threshold
         self.events: dict[tuple[str, str, int], deque[float]] = defaultdict(deque)
@@ -116,7 +116,7 @@ class BruteForceTracker:
     AUTH_PORTS = {21: "FTP", 22: "SSH", 23: "Telnet", 3389: "RDP", 5900: "VNC"}
 
     def __init__(self, window_sec: float = 30.0, threshold: int = 12):
-        self.window_sec = window_sec
+        self.window_sec = starvation_window if starvation_window is not None else window_sec
         self.threshold = threshold
         self.events: dict[tuple[str, int], deque[float]] = defaultdict(deque)
 
@@ -146,7 +146,7 @@ class LateralMovementTracker:
     LATERAL_PORTS = {139, 445, 3389, 5985}
 
     def __init__(self, window_sec: float = 60.0, host_threshold: int = 4):
-        self.window_sec = window_sec
+        self.window_sec = starvation_window if starvation_window is not None else window_sec
         self.host_threshold = host_threshold
         self.targets: dict[str, dict[str, float]] = defaultdict(dict)
 
@@ -176,10 +176,11 @@ class DHCPMonitor:
         self,
         starvation_threshold: int = 15,
         window_sec: float = 10.0,
+        starvation_window: float | None = None,
         trusted_servers: set[str] | None = None,
     ):
         self.starvation_threshold = starvation_threshold
-        self.window_sec = window_sec
+        self.window_sec = starvation_window if starvation_window is not None else window_sec
         self.trusted_servers: set[str] = set(trusted_servers or [])
         self.known_servers: set[str] = set(self.trusted_servers)
         self.discover_events: deque[float] = deque()
