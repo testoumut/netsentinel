@@ -6,10 +6,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 DEFAULT_MODEL_PATH = "models/live_iforest.joblib"
+FEATURE_NAMES = ["pkt_count", "unique_ports", "syn_ratio", "stealth_ratio", "avg_pkt_size"]
 
 
 class LiveMLEngine:
-    """Scaled Isolation Forest pipeline for real-time network anomaly scoring."""
+    """Scaled Isolation Forest pipeline with Z-score Explainable AI (XAI) attribution."""
 
     def __init__(self, model_path: str = DEFAULT_MODEL_PATH):
         self.model_path = model_path
@@ -50,7 +51,6 @@ class LiveMLEngine:
             return {"real_samples": 0, "total_samples": 600, "model_path": self.model_path}
 
         X_real = np.array(samples, dtype=float)
-        # If network was quiet during calibration, blend with a small synthetic floor to prevent overfitting
         if real_count < 30:
             X_syn = self._generate_synthetic_normal(n_samples=100)
             X_train = np.vstack([X_real, X_syn])
@@ -64,6 +64,18 @@ class LiveMLEngine:
             "model_path": self.model_path,
         }
 
+    def explain_features(self, features: np.ndarray, top_k: int = 2) -> str:
+        """Explain which features deviated most from calibrated baseline (Z-score attribution)."""
+        scaler: StandardScaler = self.pipeline.named_steps["scaler"]
+        z_scores = scaler.transform(features)[0]
+        ranked = sorted(
+            zip(FEATURE_NAMES, z_scores),
+            key=lambda x: abs(x[1]),
+            reverse=True,
+        )
+        top_reasons = [f"{name} ({z:+.1f}σ)" for name, z in ranked[:top_k] if abs(z) >= 1.5]
+        return ", ".join(top_reasons) if top_reasons else "multi-feature shift"
+
     def score_host(
         self,
         pkt_count: int,
@@ -71,10 +83,10 @@ class LiveMLEngine:
         syn_count: int,
         stealth_count: int,
         avg_pkt_size: float,
-    ) -> tuple[bool, float]:
-        """Return (is_anomaly, anomaly_score). Lower score = more anomalous."""
+    ) -> tuple[bool, float, str]:
+        """Return (is_anomaly, anomaly_score, xai_explanation)."""
         if pkt_count <= 0:
-            return False, 0.0
+            return False, 0.0, ""
 
         features = np.array([[
             float(pkt_count),
@@ -86,4 +98,5 @@ class LiveMLEngine:
 
         pred = int(self.pipeline.predict(features)[0])  # -1 = anomaly, 1 = normal
         score = float(self.pipeline.decision_function(features)[0])
-        return (pred == -1), round(score, 3)
+        explanation = self.explain_features(features) if pred == -1 else ""
+        return (pred == -1), round(score, 3), explanation

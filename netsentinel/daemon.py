@@ -21,7 +21,7 @@ console = Console()
 
 
 def _handle_sigint(signum, frame):
-    console.print("\n[bold cyan][*] NetSentinel v11.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
+    console.print("\n[bold cyan][*] NetSentinel v11.1 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
     os._exit(0)
 
 
@@ -57,14 +57,14 @@ def log_alert(log_path: str, alert: dict) -> None:
 
 
 def print_alert_row(alert: dict) -> None:
-    table = Table(title="NetSentinel v11.0 Real-Time IDS/IPS Alert", header_style="bold")
+    table = Table(title="NetSentinel v11.1 Real-Time IDS/IPS Alert", header_style="bold")
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
+    table.add_column("MITRE")
     table.add_column("Source IP")
     table.add_column("MAC / Vendor")
-    table.add_column("OS (TTL)")
     table.add_column("Action")
-    table.add_column("Reasons")
+    table.add_column("Reasons / XAI")
 
     sev = alert["severity"]
     sev_style = "bold red" if sev == "CRITICAL" else ("bold yellow" if sev == "HIGH" else "bold magenta")
@@ -74,9 +74,9 @@ def print_alert_row(alert: dict) -> None:
     table.add_row(
         short_time,
         f"[{sev_style}]{sev}[/{sev_style}]",
+        f"[cyan]{alert['mitre']}[/cyan]",
         f"{alert['source']}\n[dim]{alert['hostname']}[/dim]",
         f"{alert['mac']}\n[dim]{alert['vendor']}[/dim]",
-        alert["os_guess"],
         f"[{action_style}]{alert['action']}[/{action_style}]",
         alert["reason"],
     )
@@ -166,7 +166,15 @@ def run_daemon(
     db_buffer = []
     last_tick = time.time()
 
-    def emit_alert(src_ip: str, severity: str, reason: str, cooldown_key: str, cooldown_sec: int = 30, os_override: str | None = None):
+    def emit_alert(
+        src_ip: str,
+        severity: str,
+        mitre: str,
+        reason: str,
+        cooldown_key: str,
+        cooldown_sec: int = 30,
+        os_override: str | None = None,
+    ):
         now_ts = time.time()
         if now_ts - alert_cooldown.get(cooldown_key, 0) < cooldown_sec:
             return
@@ -186,18 +194,19 @@ def run_daemon(
             "os_guess": os_override or guess_os_from_ttl(ip_ttls.get(src_ip)),
             "hostname": resolve_hostname(src_ip),
             "severity": severity,
+            "mitre": mitre,
             "action": action,
             "reason": reason,
         }
         print_alert_row(alert)
         log_alert(log_path, alert)
-        send_desktop_notification(f"NetSentinel [{severity} | {action}]", f"{src_ip}: {reason}")
+        send_desktop_notification(f"NetSentinel [{severity} | {mitre}]", f"{src_ip}: {reason}")
 
     def on_packet(pkt):
         nonlocal last_tick
         now_ts = time.time()
 
-        # 1. Instant ARP Spoofing / MITM Check
+        # 1. Instant ARP Spoofing / MITM Check (T1557.002)
         if pkt.haslayer(ARP) and pkt[ARP].op == 2:
             src_ip = pkt[ARP].psrc
             src_mac = pkt[ARP].hwsrc
@@ -206,6 +215,7 @@ def run_daemon(
                 emit_alert(
                     src_ip,
                     "CRITICAL",
+                    "T1557.002",
                     f"ARP Spoofing / MITM: {src_ip} changed MAC {arp_table[src_ip]} -> {src_mac}",
                     cooldown_key=f"arp:{src_ip}",
                     cooldown_sec=15,
@@ -213,7 +223,7 @@ def run_daemon(
                 )
             arp_table[src_ip] = src_mac
 
-        # 2. Instant DNS Tunneling Check
+        # 2. Instant DNS Tunneling Check (T1071.004)
         if pkt.haslayer(IP) and pkt.haslayer(DNS) and pkt.haslayer(DNSQR):
             src_ip = pkt[IP].src
             ip_ttls[src_ip] = int(pkt[IP].ttl)
@@ -223,11 +233,11 @@ def run_daemon(
                 qname = pkt[DNSQR].qname.decode("utf-8", errors="ignore")
                 is_tunnel, reason = detect_dns_tunneling(qname)
                 if is_tunnel:
-                    emit_alert(src_ip, "CRITICAL", reason, cooldown_key=f"dns:{src_ip}", cooldown_sec=10)
+                    emit_alert(src_ip, "CRITICAL", "T1071.004", reason, cooldown_key=f"dns:{src_ip}", cooldown_sec=10)
             except Exception:
                 pass
 
-        # 3. Instant TCP Scan + C2 Beaconing Check
+        # 3. Instant TCP Scan (T1046) + C2 Beaconing (T1071)
         if pkt.haslayer(IP) and pkt.haslayer(TCP):
             src_ip = pkt[IP].src
             dst_ip = pkt[IP].dst
@@ -247,7 +257,7 @@ def run_daemon(
                 win_syn[src_ip] += 1
                 is_beacon, b_reason = c2_tracker.record_and_check(src_ip, dst_ip, now_ts)
                 if is_beacon:
-                    emit_alert(src_ip, "HIGH", b_reason, cooldown_key=f"c2:{src_ip}:{dst_ip}", cooldown_sec=60)
+                    emit_alert(src_ip, "HIGH", "T1071", b_reason, cooldown_key=f"c2:{src_ip}:{dst_ip}", cooldown_sec=60)
             elif flags == 0x01:
                 win_fin[src_ip] += 1
             elif flags == 0x29:
@@ -257,6 +267,7 @@ def run_daemon(
                 emit_alert(
                     src_ip,
                     "HIGH",
+                    "T1046",
                     f"Instant Port Scan ({len(win_ports[src_ip])} unique ports; SYN={win_syn[src_ip]})",
                     cooldown_key=f"scan:{src_ip}",
                     cooldown_sec=20,
@@ -265,6 +276,7 @@ def run_daemon(
                 emit_alert(
                     src_ip,
                     "HIGH",
+                    "T1046",
                     f"Instant Stealth FIN scan ({win_fin[src_ip]} FIN packets)",
                     cooldown_key=f"fin:{src_ip}",
                     cooldown_sec=20,
@@ -273,12 +285,13 @@ def run_daemon(
                 emit_alert(
                     src_ip,
                     "HIGH",
+                    "T1046",
                     f"Instant Stealth Xmas scan ({win_xmas[src_ip]} Xmas packets)",
                     cooldown_key=f"xmas:{src_ip}",
                     cooldown_sec=20,
                 )
 
-        # 4. Periodic Tick (SQLite Slow-Scan + Calibrated ML Anomaly Scoring)
+        # 4. Periodic Tick (SQLite Slow-Scan + Calibrated ML with XAI)
         if now_ts - last_tick >= window_sec:
             last_tick = now_ts
             state.record_events(db_buffer)
@@ -293,7 +306,7 @@ def run_daemon(
                 if len(ports) <= 2 and win_syn[src_ip] <= 3 and stealth_count == 0:
                     continue
 
-                is_ml_anomaly, ml_score = ml_engine.score_host(
+                is_ml_anomaly, ml_score, xai = ml_engine.score_host(
                     pkt_count=pkt_count,
                     unique_ports=len(ports),
                     syn_count=win_syn[src_ip],
@@ -304,7 +317,8 @@ def run_daemon(
                     emit_alert(
                         src_ip,
                         "MEDIUM",
-                        f"ML Anomaly (score={ml_score}, ports={len(ports)}, SYN={win_syn[src_ip]})",
+                        "T1595",
+                        f"ML Anomaly (score={ml_score}) | Why: {xai}",
                         cooldown_key=f"ml:{src_ip}",
                         cooldown_sec=45,
                     )
@@ -313,6 +327,7 @@ def run_daemon(
                 emit_alert(
                     src_ip,
                     "HIGH",
+                    "T1595.001",
                     f"Low-and-Slow scan detected ({unique_ports} unique ports in {slow_window_sec // 60}m window)",
                     cooldown_key=f"slow:{src_ip}",
                     cooldown_sec=120,
@@ -326,7 +341,7 @@ def run_daemon(
             win_xmas.clear()
 
     mode_str = "[bold red]IPS ACTIVE (Auto-Block ON)[/bold red]" if auto_block else "[bold green]IDS (Monitor Only)[/bold green]"
-    console.print(f"[bold green][*] NetSentinel v11.0 started[/bold green] | Interface: {interface} | Mode: {mode_str}")
+    console.print(f"[bold green][*] NetSentinel v11.1 started[/bold green] | Interface: {interface} | Mode: {mode_str} | MITRE + XAI: Active")
     console.print(f"[*] Whitelisted IPs: {', '.join(sorted(ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} (Press Ctrl+C to stop)")
 
@@ -334,7 +349,7 @@ def run_daemon(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v11.0 Real-Time Streaming IDS/IPS + Self-Calibrating ML")
+    parser = argparse.ArgumentParser(description="NetSentinel v11.1 Real-Time Streaming IDS/IPS + MITRE ATT&CK + XAI")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
     parser.add_argument("--window", type=int, default=10, help="ML/SQLite tick interval in seconds")
     parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds")
