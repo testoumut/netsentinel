@@ -1,69 +1,59 @@
 import json
 import os
-from collections import Counter
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
 import uvicorn
 from netsentinel.ips import ActiveDefenseIPS
 
-LOG_PATH = os.environ.get("NETSENTINEL_LOG", "logs/alerts.jsonl")
-
 app = FastAPI(title="NetSentinel")
 
-
-class BlockRequest(BaseModel):
-    ip: str
+ALERTS_PATH = "logs/alerts.jsonl"
+EVIDENCE_DIR = os.path.abspath("logs/evidence")
 
 
 def load_alerts(limit: int = 300) -> list[dict]:
-    if not os.path.exists(LOG_PATH):
+    if not os.path.exists(ALERTS_PATH):
         return []
     alerts = []
-    with open(LOG_PATH, "r", encoding="utf-8") as f:
-        for idx, line in enumerate(f):
+    with open(ALERTS_PATH, "r", encoding="utf-8") as f:
+        for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                item = json.loads(line)
-                item["_id"] = idx
-                alerts.append(item)
+                alerts.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
-    alerts.reverse()
-    return alerts[:limit]
+    return list(reversed(alerts[-limit:]))
 
 
 @app.get("/api/alerts")
-def api_alerts():
-    alerts = load_alerts(limit=300)
-    sev_counts = Counter(a.get("severity", "UNKNOWN") for a in alerts)
-    blocked_ips = sorted({a.get("source") for a in alerts if "BLOCKED" in a.get("action", "")})
-
-    return JSONResponse({
-        "counts": {
-            "ALL": len(alerts),
-            "CRITICAL": sev_counts.get("CRITICAL", 0),
-            "HIGH": sev_counts.get("HIGH", 0),
-            "MEDIUM": sev_counts.get("MEDIUM", 0),
-            "BLOCKED": len(blocked_ips),
-        },
-        "alerts": alerts,
-    })
+def get_alerts():
+    return {"alerts": load_alerts()}
 
 
-@app.post("/api/block")
-def api_block(req: BlockRequest):
+@app.get("/api/evidence/{filename}")
+def download_evidence(filename: str):
+    safe_name = os.path.basename(filename)
+    if not safe_name.endswith(".pcap"):
+        raise HTTPException(status_code=400, detail="Only .pcap files are allowed.")
+    full_path = os.path.abspath(os.path.join(EVIDENCE_DIR, safe_name))
+    if not full_path.startswith(EVIDENCE_DIR) or not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="Evidence file not found.")
+    return FileResponse(full_path, media_type="application/vnd.tcpdump.pcap", filename=safe_name)
+
+
+@app.post("/api/block/{ip}")
+def block_ip(ip: str):
     ips = ActiveDefenseIPS(enabled=True)
-    ok, msg = ips.block_ip(req.ip)
-    return JSONResponse({"ok": ok, "message": msg})
+    ok, msg = ips.block_ip(ip)
+    return {"ok": ok, "message": msg}
 
 
 @app.post("/api/unblock-all")
-def api_unblock_all():
+def unblock_all():
     msg = ActiveDefenseIPS.flush_all_blocks()
-    return JSONResponse({"status": "ok", "message": msg})
+    return {"ok": True, "message": msg}
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -71,497 +61,415 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>NetSentinel</title>
+<title>NetSentinel — Event Console</title>
 <style>
   :root {
-    --bg: #ffffff;
-    --bg-subtle: #f7f8fa;
-    --bg-hover: #f1f3f5;
-    --bg-selected: #eef2ff;
-    --border: #e4e7ec;
-    --text: #111827;
-    --text-sec: #4b5563;
-    --text-muted: #6b7280;
-    --crit: #b91c1c;
-    --crit-bg: #fef2f2;
-    --high: #b45309;
-    --high-bg: #fffbeb;
-    --med: #374151;
-    --med-bg: #f3f4f6;
-    --ok: #15803d;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    --bg: #121212;
+    --surface: #181818;
+    --surface-hover: #202020;
+    --surface-active: #262626;
+    --border: #2a2a2a;
+    --text: #d4d4d4;
+    --text-strong: #f5f5f5;
+    --muted: #7a7a7a;
+    --crit: #e05252;
+    --high: #d99038;
+    --med: #8c8c8c;
+    --link: #7aa2d4;
+    --mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
-
-  [data-theme="dark"] {
-    --bg: #0f1115;
-    --bg-subtle: #15181e;
-    --bg-hover: #1b1f27;
-    --bg-selected: #1e2433;
-    --border: #262b36;
-    --text: #f3f4f6;
-    --text-sec: #9ca3af;
-    --text-muted: #6b7280;
-    --crit: #f87171;
-    --crit-bg: rgba(248, 113, 113, 0.12);
-    --high: #fbbf24;
-    --high-bg: rgba(251, 191, 36, 0.12);
-    --med: #d1d5db;
-    --med-bg: #1f242d;
-    --ok: #4ade80;
-  }
-
   * { box-sizing: border-box; margin: 0; padding: 0; }
-
-  html, body {
-    height: 100%;
+  body {
     background: var(--bg);
     color: var(--text);
     font-family: var(--sans);
-    font-size: 13px;
-    line-height: 1.4;
-    -webkit-font-smoothing: antialiased;
+    font-size: 12px;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
   }
 
-  .app {
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-  }
-
-  /* Top Bar */
-  header {
-    height: 44px;
-    padding: 0 16px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-subtle);
+  /* Top toolbar (Burp / Wireshark style) */
+  .toolbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-shrink: 0;
+    height: 38px;
+    padding: 0 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
   }
-
-  .left-bar {
+  .brand {
     display: flex;
     align-items: center;
-    gap: 16px;
-  }
-
-  .title {
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text-strong);
     font-weight: 600;
-    font-size: 13px;
-    letter-spacing: -0.01em;
+  }
+  .brand .ver { color: var(--muted); font-weight: 400; }
+  .toolbar-mid {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex: 1;
+    max-width: 520px;
   }
-
-  .status-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--ok);
-  }
-
-  .tabs {
-    display: flex;
-    gap: 2px;
-  }
-
-  .tab {
-    background: transparent;
-    border: none;
-    color: var(--text-sec);
-    padding: 5px 9px;
-    font-size: 12px;
-    font-family: var(--sans);
-    border-radius: 4px;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .tab:hover { background: var(--bg-hover); color: var(--text); }
-  .tab.active { background: var(--bg); color: var(--text); font-weight: 500; box-shadow: 0 0 0 1px var(--border); }
-
-  .count {
+  .search-input {
+    width: 100%;
+    height: 25px;
+    background: #101010;
+    border: 1px solid var(--border);
+    color: var(--text-strong);
     font-family: var(--mono);
     font-size: 11px;
-    color: var(--text-muted);
+    padding: 0 8px;
+    outline: none;
   }
-
-  .right-bar {
+  .search-input:focus { border-color: #525252; }
+  .sev-select {
+    height: 25px;
+    background: #101010;
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 0 6px;
+    outline: none;
+  }
+  .toolbar-right {
     display: flex;
     align-items: center;
     gap: 8px;
   }
-
-  input[type="text"] {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    color: var(--text);
-    padding: 4px 8px;
-    border-radius: 4px;
-    font-size: 12px;
-    width: 220px;
-    font-family: var(--mono);
-    outline: none;
-  }
-
-  input[type="text"]:focus { border-color: var(--text-sec); }
-
   .btn {
-    background: var(--bg);
-    border: 1px solid var(--border);
+    height: 25px;
+    padding: 0 10px;
+    background: #222222;
+    border: 1px solid #333333;
     color: var(--text);
-    padding: 4px 9px;
-    border-radius: 4px;
-    font-size: 12px;
     font-family: var(--sans);
+    font-size: 11px;
     cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
   }
+  .btn:hover { background: #2c2c2c; color: var(--text-strong); }
+  .btn-danger { border-color: #5c2828; color: #e88b8b; background: #241515; }
+  .btn-danger:hover { background: #361b1b; color: #ffb3b3; }
 
-  .btn:hover { background: var(--bg-hover); }
-  .btn-danger { color: var(--crit); }
-
-  /* Workspace Split Pane */
+  /* Split workspace */
   .workspace {
-    display: flex;
     flex: 1;
-    min-height: 0;
+    display: grid;
+    grid-template-columns: 1.7fr 1fr;
+    overflow: hidden;
   }
 
-  .feed {
-    flex: 1;
+  /* Left table */
+  .table-pane {
     overflow-y: auto;
-    min-width: 0;
+    border-right: 1px solid var(--border);
   }
-
   table {
     width: 100%;
     border-collapse: collapse;
-    text-align: left;
+    table-layout: fixed;
   }
-
-  th {
+  thead th {
     position: sticky;
     top: 0;
-    background: var(--bg-subtle);
-    border-bottom: 1px solid var(--border);
-    padding: 7px 12px;
-    font-size: 11px;
+    background: #161616;
+    color: var(--muted);
     font-weight: 500;
-    color: var(--text-muted);
-    z-index: 2;
-  }
-
-  td {
-    padding: 7px 12px;
+    text-align: left;
+    padding: 6px 10px;
     border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    user-select: none;
+  }
+  tbody tr {
+    border-bottom: 1px solid #1e1e1e;
+    cursor: pointer;
+  }
+  tbody tr:hover { background: var(--surface-hover); }
+  tbody tr.selected { background: var(--surface-active); }
+  tbody td {
+    padding: 6px 10px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 340px;
-  }
-
-  tbody tr { cursor: pointer; }
-  tbody tr:hover td { background: var(--bg-hover); }
-  tbody tr.selected td { background: var(--bg-selected); }
-
-  .mono { font-family: var(--mono); font-size: 12px; }
-  .muted { color: var(--text-muted); }
-
-  .pill {
     font-family: var(--mono);
     font-size: 11px;
-    font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 3px;
-    display: inline-block;
   }
+  .col-time { width: 78px; color: var(--muted); }
+  .col-sev { width: 76px; font-weight: 600; }
+  .col-mitre { width: 84px; color: var(--link); }
+  .col-src { width: 130px; color: var(--text-strong); }
+  .col-msg { font-family: var(--sans); color: var(--text); }
+  .col-pcap { width: 54px; text-align: right; color: var(--muted); }
 
-  .pill-CRITICAL { color: var(--crit); background: var(--crit-bg); }
-  .pill-HIGH { color: var(--high); background: var(--high-bg); }
-  .pill-MEDIUM { color: var(--med); background: var(--med-bg); }
+  .sev-CRITICAL { color: var(--crit); }
+  .sev-HIGH { color: var(--high); }
+  .sev-MEDIUM { color: var(--med); }
 
-  .blocked-tag {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--crit);
-    font-weight: 600;
-  }
-
-  /* Right Inspector Drawer */
-  .inspector {
-    width: 360px;
-    border-left: 1px solid var(--border);
-    background: var(--bg-subtle);
+  /* Right detail pane */
+  .detail-pane {
+    overflow-y: auto;
+    background: #141414;
     display: flex;
     flex-direction: column;
-    flex-shrink: 0;
-    overflow-y: auto;
   }
-
-  .inspector-empty {
-    padding: 32px 20px;
-    color: var(--text-muted);
-    font-size: 12px;
-  }
-
-  .ins-head {
-    padding: 14px 16px;
+  .detail-header {
+    padding: 10px 14px;
     border-bottom: 1px solid var(--border);
     display: flex;
-    align-items: center;
     justify-content: space-between;
+    align-items: center;
+    background: #161616;
   }
-
-  .ins-section {
-    padding: 14px 16px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .ins-label {
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--text-muted);
-    margin-bottom: 8px;
-  }
-
-  .kv {
-    display: grid;
-    grid-template-columns: 92px 1fr;
-    gap: 6px 8px;
-    font-size: 12px;
-  }
-
-  .kv-k { color: var(--text-muted); }
-  .kv-v { font-family: var(--mono); word-break: break-all; }
-
-  pre {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 10px;
+  .detail-title {
     font-family: var(--mono);
     font-size: 11px;
-    overflow-x: auto;
-    color: var(--text-sec);
-    white-space: pre-wrap;
+    color: var(--text-strong);
+    font-weight: 600;
+  }
+  .detail-body { padding: 14px; flex: 1; }
+  .summary-line {
+    padding: 10px;
+    background: #101010;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--text-strong);
+    margin-bottom: 14px;
     word-break: break-word;
   }
+  .summary-line.border-CRITICAL { border-left-color: var(--crit); }
+  .summary-line.border-HIGH { border-left-color: var(--high); }
 
-  /* Footer Status Bar */
-  footer {
-    height: 26px;
-    padding: 0 16px;
+  .meta-table { width: 100%; border-collapse: collapse; margin-bottom: 16px; }
+  .meta-table td {
+    padding: 5px 0;
+    border-bottom: 1px solid #1f1f1f;
+    font-size: 11px;
+    vertical-align: top;
+  }
+  .meta-table .k { width: 110px; color: var(--muted); font-family: var(--sans); }
+  .meta-table .v { font-family: var(--mono); color: var(--text); word-break: break-all; }
+  .meta-table a { color: var(--link); text-decoration: none; }
+  .meta-table a:hover { text-decoration: underline; }
+
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+  /* Bottom status bar */
+  .statusbar {
+    height: 24px;
+    padding: 0 12px;
+    background: var(--surface);
     border-top: 1px solid var(--border);
-    background: var(--bg-subtle);
     display: flex;
     align-items: center;
     justify-content: space-between;
     font-family: var(--mono);
     font-size: 11px;
-    color: var(--text-muted);
-    flex-shrink: 0;
+    color: var(--muted);
   }
+  .statusbar span strong { color: var(--text); font-weight: 500; }
+  .empty { padding: 24px; color: var(--muted); font-family: var(--mono); font-size: 11px; }
 </style>
 </head>
 <body>
-<div class="app">
-  <header>
-    <div class="left-bar">
-      <div class="title">
-        <span class="status-dot"></span>
-        <span>NetSentinel</span>
-      </div>
-      <div class="tabs">
-        <button class="tab active" onclick="setFilter('ALL', this)">All <span class="count" id="cALL">0</span></button>
-        <button class="tab" onclick="setFilter('CRITICAL', this)">Critical <span class="count" id="cCRITICAL">0</span></button>
-        <button class="tab" onclick="setFilter('HIGH', this)">High <span class="count" id="cHIGH">0</span></button>
-        <button class="tab" onclick="setFilter('MEDIUM', this)">Medium <span class="count" id="cMEDIUM">0</span></button>
-      </div>
-    </div>
-    <div class="right-bar">
-      <input type="text" id="searchInput" placeholder="Filter ip, vendor, reason..." oninput="renderTable()" />
-      <button class="btn btn-danger" onclick="flushBlocks()">Flush IPS</button>
-      <button class="btn" onclick="toggleTheme()" id="themeBtn">Dark</button>
-    </div>
-  </header>
 
-  <div class="workspace">
-    <div class="feed">
-      <table>
-        <thead>
-          <tr>
-            <th style="width: 84px;">Time</th>
-            <th style="width: 88px;">Severity</th>
-            <th style="width: 130px;">Source IP</th>
-            <th style="width: 120px;">Host</th>
-            <th style="width: 110px;">Action</th>
-            <th>Details</th>
-          </tr>
-        </thead>
-        <tbody id="alertBody">
-          <tr><td colspan="6" class="muted" style="padding: 24px 12px;">Listening for events...</td></tr>
-        </tbody>
-      </table>
-    </div>
+<div class="toolbar">
+  <div class="brand">netsentinel <span class="ver">v15.1</span></div>
+  <div class="toolbar-mid">
+    <input id="filterInput" class="search-input" type="text" placeholder="Filter by IP, MITRE, hostname, reason..." oninput="applyFilter()" />
+    <select id="sevFilter" class="sev-select" onchange="applyFilter()">
+      <option value="ALL">ALL</option>
+      <option value="CRITICAL">CRITICAL</option>
+      <option value="HIGH">HIGH</option>
+      <option value="MEDIUM">MEDIUM</option>
+    </select>
+  </div>
+  <div class="toolbar-right">
+    <button class="btn" onclick="fetchAlerts()">Reload</button>
+    <button class="btn btn-danger" onclick="flushBlocks()">Flush IPS</button>
+  </div>
+</div>
 
-    <aside class="inspector" id="inspector">
-      <div class="inspector-empty">Select an event row to inspect packet metadata, vendor info, and IPS controls.</div>
-    </aside>
+<div class="workspace">
+  <div class="table-pane">
+    <table>
+      <thead>
+        <tr>
+          <th class="col-time">UTC</th>
+          <th class="col-sev">SEV</th>
+          <th class="col-mitre">MITRE</th>
+          <th class="col-src">SOURCE</th>
+          <th>SUMMARY</th>
+          <th class="col-pcap">PCAP</th>
+        </tr>
+      </thead>
+      <tbody id="alertBody">
+        <tr><td colspan="6" class="empty">No events loaded.</td></tr>
+      </tbody>
+    </table>
   </div>
 
-  <footer>
-    <span id="footerLeft">logs/alerts.jsonl</span>
-    <span id="footerRight">Syncing...</span>
-  </footer>
+  <div class="detail-pane" id="detailPane">
+    <div class="detail-header">
+      <span class="detail-title">INSPECTOR</span>
+    </div>
+    <div class="detail-body">
+      <div class="empty">Select an event row to inspect packet metadata and evidence.</div>
+    </div>
+  </div>
+</div>
+
+<div class="statusbar">
+  <span id="statusCounts">events: <strong>0</strong> | critical/high: <strong>0</strong> | sources: <strong>0</strong> | pcaps: <strong>0</strong></span>
+  <span id="statusSync">polling: 3s</span>
 </div>
 
 <script>
-  let allAlerts = [];
-  let currentFilter = 'ALL';
-  let selectedId = null;
+let rawAlerts = [];
+let filteredAlerts = [];
+let selectedIdx = 0;
 
-  function toggleTheme() {
-    const html = document.documentElement;
-    const isDark = html.getAttribute('data-theme') === 'dark';
-    html.setAttribute('data-theme', isDark ? 'light' : 'dark');
-    document.getElementById('themeBtn').textContent = isDark ? 'Dark' : 'Light';
+function mitreUrl(code) {
+  if (!code || !code.startsWith("T")) return "https://attack.mitre.org/";
+  return `https://attack.mitre.org/techniques/${code.replace(".", "/")}/`;
+}
+
+function escapeHtml(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function applyFilter() {
+  const q = document.getElementById("filterInput").value.trim().toLowerCase();
+  const sev = document.getElementById("sevFilter").value;
+
+  filteredAlerts = rawAlerts.filter(a => {
+    if (sev !== "ALL" && a.severity !== sev) return false;
+    if (!q) return true;
+    const hay = `${a.source} ${a.hostname} ${a.mitre} ${a.reason} ${a.mac} ${a.vendor}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (selectedIdx >= filteredAlerts.length) selectedIdx = 0;
+  renderTable();
+  renderDetail();
+}
+
+function renderTable() {
+  const tbody = document.getElementById("alertBody");
+  if (!filteredAlerts.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty">No matching events.</td></tr>';
+    return;
   }
-
-  function setFilter(sev, btn) {
-    currentFilter = sev;
-    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    renderTable();
-  }
-
-  function esc(str) {
-    return String(str || '').replace(/[&<>"']/g, m => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    })[m]);
-  }
-
-  function selectRow(id) {
-    selectedId = id;
-    renderTable();
-    renderInspector();
-  }
-
-  function renderInspector() {
-    const panel = document.getElementById('inspector');
-    const item = allAlerts.find(a => a._id === selectedId);
-    if (!item) {
-      panel.innerHTML = '<div class="inspector-empty">Select an event row to inspect packet metadata, vendor info, and IPS controls.</div>';
-      return;
-    }
-
-    const cleanObj = { ...item };
-    delete cleanObj._id;
-
-    panel.innerHTML = `
-      <div class="ins-head">
-        <span class="mono" style="font-weight:600;">${esc(item.source)}</span>
-        <button class="btn btn-danger" onclick="blockSingleIp('${esc(item.source)}')">Block IP</button>
-      </div>
-      <div class="ins-section">
-        <div class="ins-label">Host Fingerprint</div>
-        <div class="kv">
-          <div class="kv-k">Severity</div><div class="kv-v">${esc(item.severity)}</div>
-          <div class="kv-k">Action</div><div class="kv-v">${esc(item.action || 'ALERT ONLY')}</div>
-          <div class="kv-k">Hostname</div><div class="kv-v">${esc(item.hostname || 'Unknown')}</div>
-          <div class="kv-k">MAC</div><div class="kv-v">${esc(item.mac || 'Unknown')}</div>
-          <div class="kv-k">Vendor</div><div class="kv-v">${esc(item.vendor || 'Unknown')}</div>
-          <div class="kv-k">OS (TTL)</div><div class="kv-v">${esc(item.os_guess || 'Unknown')}</div>
-          <div class="kv-k">Time (UTC)</div><div class="kv-v">${esc((item.timestamp || '').replace('T', ' ').split('.')[0])}</div>
-        </div>
-      </div>
-      <div class="ins-section">
-        <div class="ins-label">Detection Reason</div>
-        <div style="font-size:12px;">${esc(item.reason)}</div>
-      </div>
-      <div class="ins-section" style="border-bottom:none;">
-        <div class="ins-label">Raw Event JSON</div>
-        <pre>${esc(JSON.stringify(cleanObj, null, 2))}</pre>
-      </div>
+  tbody.innerHTML = filteredAlerts.map((a, idx) => {
+    const t = (a.timestamp || "").split("T")[1]?.split(".")[0] || "-";
+    const sev = a.severity || "MEDIUM";
+    return `
+      <tr class="${idx === selectedIdx ? 'selected' : ''}" onclick="selectRow(${idx})">
+        <td class="col-time">${escapeHtml(t)}</td>
+        <td class="col-sev sev-${escapeHtml(sev)}">${escapeHtml(sev)}</td>
+        <td class="col-mitre">${escapeHtml(a.mitre || "-")}</td>
+        <td class="col-src">${escapeHtml(a.source || "-")}</td>
+        <td class="col-msg">${escapeHtml(a.reason || "")}</td>
+        <td class="col-pcap">${a.evidence_pcap ? "yes" : "-"}</td>
+      </tr>
     `;
+  }).join("");
+}
+
+function renderDetail() {
+  const pane = document.getElementById("detailPane");
+  const a = filteredAlerts[selectedIdx];
+  if (!a) {
+    pane.innerHTML = `
+      <div class="detail-header"><span class="detail-title">INSPECTOR</span></div>
+      <div class="detail-body"><div class="empty">No event selected.</div></div>
+    `;
+    return;
   }
 
-  function renderTable() {
-    const q = document.getElementById('searchInput').value.toLowerCase();
-    const tbody = document.getElementById('alertBody');
+  const mitre = a.mitre || "-";
+  const pcapPath = a.evidence_pcap || "";
+  const pcapName = pcapPath ? pcapPath.split("/").pop() : "";
 
-    const filtered = allAlerts.filter(a => {
-      if (currentFilter !== 'ALL' && a.severity !== currentFilter) return false;
-      if (!q) return true;
-      return `${a.source} ${a.hostname} ${a.mac} ${a.vendor} ${a.reason} ${a.action}`.toLowerCase().includes(q);
-    });
+  pane.innerHTML = `
+    <div class="detail-header">
+      <span class="detail-title">${escapeHtml(a.source || "-")} / ${escapeHtml(mitre)}</span>
+      <span class="sev-${escapeHtml(a.severity || 'MEDIUM')}" style="font-family:var(--mono);font-size:11px;font-weight:600;">${escapeHtml(a.severity || 'MEDIUM')}</span>
+    </div>
+    <div class="detail-body">
+      <div class="summary-line border-${escapeHtml(a.severity || 'MEDIUM')}">${escapeHtml(a.reason || "")}</div>
+      <table class="meta-table">
+        <tr><td class="k">Timestamp</td><td class="v">${escapeHtml(a.timestamp || "-")}</td></tr>
+        <tr><td class="k">MITRE ATT&amp;CK</td><td class="v"><a href="${mitreUrl(mitre)}" target="_blank">${escapeHtml(mitre)}</a></td></tr>
+        <tr><td class="k">Source IP</td><td class="v">${escapeHtml(a.source || "-")}</td></tr>
+        <tr><td class="k">Hostname</td><td class="v">${escapeHtml(a.hostname || "-")}</td></tr>
+        <tr><td class="k">MAC Address</td><td class="v">${escapeHtml(a.mac || "-")}</td></tr>
+        <tr><td class="k">Vendor</td><td class="v">${escapeHtml(a.vendor || "-")}</td></tr>
+        <tr><td class="k">OS Guess</td><td class="v">${escapeHtml(a.os_guess || "-")}</td></tr>
+        <tr><td class="k">Action</td><td class="v">${escapeHtml(a.action || "ALERT ONLY")}</td></tr>
+        <tr><td class="k">Evidence</td><td class="v">${escapeHtml(pcapPath || "none")}</td></tr>
+      </table>
+      <div class="actions">
+        ${pcapName ? `<a class="btn" href="/api/evidence/${encodeURIComponent(pcapName)}" download>Download PCAP</a>` : ''}
+        <button class="btn btn-danger" onclick="blockSource('${escapeHtml(a.source || '')}')">Block ${escapeHtml(a.source || '')}</button>
+      </div>
+    </div>
+  `;
+}
 
-    if (filtered.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="6" class="muted" style="padding: 24px 12px;">No matching events.</td></tr>';
-      return;
-    }
+function selectRow(idx) {
+  selectedIdx = idx;
+  renderTable();
+  renderDetail();
+}
 
-    tbody.innerHTML = filtered.map(a => {
-      const time = (a.timestamp || '').split('T')[1]?.split('.')[0] || '';
-      const action = a.action || 'ALERT ONLY';
-      const isBlocked = action.includes('BLOCKED');
-      const isSel = a._id === selectedId ? 'selected' : '';
-      return `
-        <tr class="${isSel}" onclick="selectRow(${a._id})">
-          <td class="mono muted">${esc(time)}</td>
-          <td><span class="pill pill-${esc(a.severity)}">${esc(a.severity)}</span></td>
-          <td class="mono">${esc(a.source)}</td>
-          <td class="mono muted">${esc(a.hostname || 'Unknown')}</td>
-          <td>${isBlocked ? '<span class="blocked-tag">BLOCKED</span>' : '<span class="mono muted">LOGGED</span>'}</td>
-          <td title="${esc(a.reason)}">${esc(a.reason)}</td>
-        </tr>
-      `;
-    }).join('');
-  }
-
-  async function fetchAlerts() {
-    try {
-      const res = await fetch('/api/alerts');
-      const data = await res.json();
-      allAlerts = data.alerts || [];
-      document.getElementById('cALL').textContent = data.counts.ALL;
-      document.getElementById('cCRITICAL').textContent = data.counts.CRITICAL;
-      document.getElementById('cHIGH').textContent = data.counts.HIGH;
-      document.getElementById('cMEDIUM').textContent = data.counts.MEDIUM;
-      document.getElementById('footerRight').textContent = 'Updated ' + new Date().toLocaleTimeString() + ' · Blocked: ' + data.counts.BLOCKED;
-      if (selectedId === null && allAlerts.length > 0) {
-        selectedId = allAlerts[0]._id;
-        renderInspector();
-      }
-      renderTable();
-    } catch (e) {
-      document.getElementById('footerRight').textContent = 'Disconnected';
-    }
-  }
-
-  async function blockSingleIp(ip) {
-    const res = await fetch('/api/block', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ip })
-    });
+async function fetchAlerts() {
+  try {
+    const res = await fetch("/api/alerts");
     const data = await res.json();
-    alert(data.message);
+    rawAlerts = data.alerts || [];
+    const crit = rawAlerts.filter(a => a.severity === "CRITICAL" || a.severity === "HIGH").length;
+    const sources = new Set(rawAlerts.map(a => a.source)).size;
+    const pcaps = rawAlerts.filter(a => a.evidence_pcap).length;
+    document.getElementById("statusCounts").innerHTML =
+      `events: <strong>${rawAlerts.length}</strong> | critical/high: <strong>${crit}</strong> | sources: <strong>${sources}</strong> | pcaps: <strong>${pcaps}</strong>`;
+    document.getElementById("statusSync").textContent = "polling: 3s (ok)";
+    applyFilter();
+  } catch (e) {
+    document.getElementById("statusSync").textContent = "polling: disconnected";
   }
+}
 
-  async function flushBlocks() {
-    const res = await fetch('/api/unblock-all', { method: 'POST' });
-    const data = await res.json();
-    alert(data.message);
-  }
+async function blockSource(ip) {
+  if (!ip) return;
+  const res = await fetch(`/api/block/${encodeURIComponent(ip)}`, { method: "POST" });
+  const data = await res.json();
+  alert(data.message || "Done");
+}
 
-  fetchAlerts();
-  setInterval(fetchAlerts, 2000);
+async function flushBlocks() {
+  const res = await fetch("/api/unblock-all", { method: "POST" });
+  const data = await res.json();
+  alert(data.message || "Flushed");
+}
+
+fetchAlerts();
+setInterval(fetchAlerts, 3000);
 </script>
 </body>
 </html>
