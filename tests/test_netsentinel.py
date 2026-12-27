@@ -185,3 +185,23 @@ def test_distributed_attack_correlation():
             assert "Distributed Multi-Source" in reason
             break
     assert triggered
+
+
+def test_dhcp_explicit_allowlist():
+    from netsentinel.modern_threats import DHCPMonitor
+    mon = DHCPMonitor(trusted_servers={"192.168.1.1"})
+    ok_legit, _ = mon.record_offer("192.168.1.1")
+    ok_rogue, reason = mon.record_offer("192.168.1.99")
+    assert not ok_legit
+    assert ok_rogue and "Unauthorized Rogue DHCP" in reason
+
+
+def test_config_loader_defaults_and_override():
+    from netsentinel.config import load_config
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"trusted_dhcp_servers": ["10.0.0.1"], "ips_block_ttl_sec": 300}, f)
+        cfg = load_config(cfg_path)
+        assert cfg["trusted_dhcp_servers"] == ["10.0.0.1"]
+        assert cfg["ips_block_ttl_sec"] == 300

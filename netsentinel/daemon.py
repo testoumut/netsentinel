@@ -29,6 +29,7 @@ from netsentinel.ips import ActiveDefenseIPS
 from netsentinel.forensics import PacketFlightRecorder
 from netsentinel.siem import SIEMExporter
 from netsentinel.correlation import AgentKillChainTracker, DistributedAttackTracker
+from netsentinel.config import load_config
 
 console = Console()
 
