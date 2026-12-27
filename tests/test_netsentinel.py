@@ -197,6 +197,7 @@ def test_dhcp_explicit_allowlist():
 
 
 def test_config_loader_defaults_and_override():
+    import json
     from netsentinel.config import load_config
     with tempfile.TemporaryDirectory() as tmp:
         cfg_path = os.path.join(tmp, "config.json")

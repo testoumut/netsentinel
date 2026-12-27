@@ -170,31 +170,37 @@ class LateralMovementTracker:
 
 
 class DHCPMonitor:
-    """Detect DHCP Starvation floods and Rogue DHCP servers on the LAN (T1557)."""
+    """Detects Rogue DHCP servers (with optional explicit allowlist) and DHCP Starvation."""
 
-    def __init__(self, starvation_window: float = 10.0, starvation_threshold: int = 15):
-        self.starvation_window = starvation_window
+    def __init__(
+        self,
+        starvation_threshold: int = 15,
+        window_sec: float = 10.0,
+        trusted_servers: set[str] | None = None,
+    ):
         self.starvation_threshold = starvation_threshold
-        self.discovers: deque[float] = deque()
-        self.known_servers: set[str] = set()
+        self.window_sec = window_sec
+        self.trusted_servers: set[str] = set(trusted_servers or [])
+        self.known_servers: set[str] = set(self.trusted_servers)
+        self.discover_events: deque[float] = deque()
 
-    def record_discover(self, ts: float) -> tuple[bool, str]:
-        self.discovers.append(ts)
-        cutoff = ts - self.starvation_window
-        while self.discovers and self.discovers[0] < cutoff:
-            self.discovers.popleft()
-
-        if len(self.discovers) >= self.starvation_threshold:
-            count = len(self.discovers)
-            self.discovers.clear()
-            return True, f"DHCP Starvation flood detected ({count} DHCP Discovers in {self.starvation_window:.0f}s)"
+    def record_offer(self, server_ip: str) -> tuple[bool, str]:
+        if self.trusted_servers:
+            if server_ip not in self.trusted_servers:
+                return True, f"Unauthorized Rogue DHCP Server {server_ip} (allowed: {sorted(self.trusted_servers)})"
+            return False, ""
+        if not self.known_servers:
+            self.known_servers.add(server_ip)
+            return False, ""
+        if server_ip not in self.known_servers:
+            return True, f"Rogue DHCP Server detected: {server_ip} (known: {sorted(self.known_servers)})"
         return False, ""
 
-    def record_server_reply(self, server_mac: str, server_ip: str) -> tuple[bool, str]:
-        if not self.known_servers:
-            self.known_servers.add(server_mac)
-            return False, ""
-        if server_mac not in self.known_servers:
-            self.known_servers.add(server_mac)
-            return True, f"Rogue DHCP Server detected ({server_ip} / MAC {server_mac})"
+    def record_discover(self, ts: float) -> tuple[bool, str]:
+        self.discover_events.append(ts)
+        cutoff = ts - self.window_sec
+        while self.discover_events and self.discover_events[0] < cutoff:
+            self.discover_events.popleft()
+        if len(self.discover_events) >= self.starvation_threshold:
+            return True, f"DHCP Starvation suspected ({len(self.discover_events)} DISCOVERs in {int(self.window_sec)}s)"
         return False, ""
