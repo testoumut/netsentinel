@@ -26,6 +26,7 @@ from netsentinel.modern_threats import (
 from netsentinel.ips import ActiveDefenseIPS
 from netsentinel.forensics import PacketFlightRecorder
 from netsentinel.siem import SIEMExporter
+from netsentinel.correlation import AgentKillChainTracker, DistributedAttackTracker
 
 console = Console()
 
@@ -174,6 +175,8 @@ def run_daemon(
     ips = ActiveDefenseIPS(enabled=auto_block)
     recorder = PacketFlightRecorder(max_packets=300, evidence_dir="logs/evidence")
     siem = SIEMExporter(cef_log_path=cef_path, syslog_host=syslog_host, syslog_port=syslog_port)
+    killchain_tracker = AgentKillChainTracker(window_sec=120.0, min_stages=3)
+    dist_tracker = DistributedAttackTracker(window_sec=15.0, min_sources=5, min_total_pkts=50)
 
     arp_table = {}
     ip_macs = {}
@@ -230,6 +233,11 @@ def run_daemon(
         log_alert(log_path, alert)
         siem.export(alert)
         send_desktop_notification(f"NetSentinel [{severity} | {mitre}]", f"{src_ip}: {reason}")
+
+        if mitre != "KILL-CHAIN":
+            is_chain, chain_reason = killchain_tracker.record_alert(src_ip, mitre, now_ts)
+            if is_chain:
+                emit_alert(src_ip, "CRITICAL", "KILL-CHAIN", chain_reason, cooldown_key=f"kc:{src_ip}", cooldown_sec=60)
 
     def on_packet(pkt):
         nonlocal last_tick
@@ -326,6 +334,10 @@ def run_daemon(
 
             if flags == 0x02:
                 win_syn[src_ip] += 1
+
+                is_dist, dist_reason = dist_tracker.record_and_check(src_ip, dport, now_ts)
+                if is_dist:
+                    emit_alert(src_ip, "CRITICAL", "T1498", dist_reason, cooldown_key=f"dist:{dport}", cooldown_sec=30)
 
                 is_sflood, sf_reason = flood_tracker.record_and_check(src_ip, "SYN", dport, now_ts)
                 if is_sflood:

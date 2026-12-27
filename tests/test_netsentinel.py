@@ -157,3 +157,28 @@ def test_web_api_requires_auth():
     res_health = client.get("/api/alerts")
     assert res_health.status_code == 200
     assert len(API_TOKEN) >= 16
+
+
+def test_agent_kill_chain_correlation():
+    from netsentinel.correlation import AgentKillChainTracker
+    tracker = AgentKillChainTracker(window_sec=120.0, min_stages=3)
+
+    ok1, _ = tracker.record_alert("192.168.1.188", "T1046", 1000.0)
+    ok2, _ = tracker.record_alert("192.168.1.188", "T1110", 1008.0)
+    ok3, reason = tracker.record_alert("192.168.1.188", "T1095", 1015.0)
+    assert not ok1 and not ok2
+    assert ok3 and "Autonomous Agent" in reason and "T1046" in reason and "T1095" in reason
+
+
+def test_distributed_attack_correlation():
+    from netsentinel.correlation import DistributedAttackTracker
+    tracker = DistributedAttackTracker(window_sec=15.0, min_sources=5, min_total_pkts=25)
+    triggered = False
+    for i in range(25):
+        src = f"203.0.113.{(i % 5) + 1}"
+        ok, reason = tracker.record_and_check(src, 80, 2000.0 + i * 0.1)
+        if ok:
+            triggered = True
+            assert "Distributed Multi-Source" in reason
+            break
+    assert triggered
