@@ -24,12 +24,14 @@ from netsentinel.modern_threats import (
     DHCPMonitor,
 )
 from netsentinel.ips import ActiveDefenseIPS
+from netsentinel.forensics import PacketFlightRecorder
+from netsentinel.siem import SIEMExporter
 
 console = Console()
 
 
 def _handle_sigint(signum, frame):
-    console.print("\n[bold cyan][*] NetSentinel v13.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
+    console.print("\n[bold cyan][*] NetSentinel v14.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
     os._exit(0)
 
 
@@ -65,7 +67,7 @@ def log_alert(log_path: str, alert: dict) -> None:
 
 
 def print_alert_row(alert: dict) -> None:
-    table = Table(title="NetSentinel v13.0 Real-Time IDS/IPS Alert", header_style="bold")
+    table = Table(title="NetSentinel v14.0 Real-Time IDS/IPS Alert", header_style="bold")
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
     table.add_column("MITRE")
@@ -79,6 +81,10 @@ def print_alert_row(alert: dict) -> None:
     action_style = "bold red" if "BLOCKED" in alert["action"] else "dim"
     short_time = alert["timestamp"].split("T")[1].split(".")[0]
 
+    reason_text = alert["reason"]
+    if alert.get("evidence_pcap"):
+        reason_text += f"\n[dim]PCAP: {alert['evidence_pcap']}[/dim]"
+
     table.add_row(
         short_time,
         f"[{sev_style}]{sev}[/{sev_style}]",
@@ -86,7 +92,7 @@ def print_alert_row(alert: dict) -> None:
         f"{alert['source']}\n[dim]{alert['hostname']}[/dim]",
         f"{alert['mac']}\n[dim]{alert['vendor']}[/dim]",
         f"[{action_style}]{alert['action']}[/{action_style}]",
-        alert["reason"],
+        reason_text,
     )
     console.print(table)
 
@@ -149,9 +155,12 @@ def run_daemon(
     window_sec: int,
     slow_window_sec: int,
     log_path: str,
+    cef_path: str,
     db_path: str,
     port_threshold: int,
     auto_block: bool,
+    syslog_host: str | None = None,
+    syslog_port: int = 514,
 ) -> None:
     signal.signal(signal.SIGINT, _handle_sigint)
 
@@ -163,6 +172,8 @@ def run_daemon(
     lateral_tracker = LateralMovementTracker(window_sec=60.0, host_threshold=4)
     dhcp_monitor = DHCPMonitor(starvation_window=10.0, starvation_threshold=15)
     ips = ActiveDefenseIPS(enabled=auto_block)
+    recorder = PacketFlightRecorder(max_packets=300, evidence_dir="logs/evidence")
+    siem = SIEMExporter(cef_log_path=cef_path, syslog_host=syslog_host, syslog_port=syslog_port)
 
     arp_table = {}
     ip_macs = {}
@@ -197,6 +208,10 @@ def run_daemon(
             blocked, msg = ips.block_ip(src_ip)
             action = "BLOCKED (IPS)" if blocked else msg
 
+        evidence_pcap = None
+        if severity in ("HIGH", "CRITICAL"):
+            evidence_pcap = recorder.dump_evidence(src_ip, mitre)
+
         mac = ip_macs.get(src_ip, "Unknown")
         alert = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -209,14 +224,17 @@ def run_daemon(
             "mitre": mitre,
             "action": action,
             "reason": reason,
+            "evidence_pcap": evidence_pcap,
         }
         print_alert_row(alert)
         log_alert(log_path, alert)
+        siem.export(alert)
         send_desktop_notification(f"NetSentinel [{severity} | {mitre}]", f"{src_ip}: {reason}")
 
     def on_packet(pkt):
         nonlocal last_tick
         now_ts = time.time()
+        recorder.record(pkt)
 
         # 1. Instant ARP Spoofing / MITM Check (T1557.002)
         if pkt.haslayer(ARP) and pkt[ARP].op == 2:
@@ -243,11 +261,11 @@ def run_daemon(
             for opt in pkt[DHCP].options:
                 if isinstance(opt, tuple) and opt[0] == "message-type":
                     msg_type = opt[1]
-                    if msg_type == 1:  # DHCP Discover
+                    if msg_type == 1:
                         is_starv, reason = dhcp_monitor.record_discover(now_ts)
                         if is_starv:
                             emit_alert(src_ip, "CRITICAL", "T1557", reason, cooldown_key="dhcp:starv", cooldown_sec=20, os_override="N/A (DHCP)")
-                    elif msg_type in (2, 5):  # DHCP Offer / ACK
+                    elif msg_type in (2, 5):
                         is_rogue, reason = dhcp_monitor.record_server_reply(src_mac, src_ip)
                         if is_rogue:
                             emit_alert(src_ip, "CRITICAL", "T1557", reason, cooldown_key=f"dhcp:rogue:{src_mac}", cooldown_sec=30, os_override="N/A (DHCP)")
@@ -255,7 +273,7 @@ def run_daemon(
 
         # 3. Instant ICMP Tunneling Check (T1095)
         if pkt.haslayer(IP) and pkt.haslayer(ICMP) and pkt.haslayer(Raw):
-            if pkt[ICMP].type in (8, 0):  # Echo Request / Reply
+            if pkt[ICMP].type in (8, 0):
                 src_ip = pkt[IP].src
                 ip_ttls[src_ip] = int(pkt[IP].ttl)
                 if pkt.haslayer(Ether):
@@ -305,7 +323,7 @@ def run_daemon(
             win_bytes[src_ip] += len(pkt)
             db_buffer.append((now_ts, src_ip, dport))
 
-            if flags == 0x02:  # SYN
+            if flags == 0x02:
                 win_syn[src_ip] += 1
 
                 is_sflood, sf_reason = flood_tracker.record_and_check(src_ip, "SYN", dport, now_ts)
@@ -407,19 +425,22 @@ def run_daemon(
             win_xmas.clear()
 
     mode_str = "[bold red]IPS ACTIVE (Auto-Block ON)[/bold red]" if auto_block else "[bold green]IDS (Monitor Only)[/bold green]"
-    console.print(f"[bold green][*] NetSentinel v13.0 started[/bold green] | Interface: {interface} | Mode: {mode_str} | Full Threat Suite Active")
+    console.print(f"[bold green][*] NetSentinel v14.0 started[/bold green] | Interface: {interface} | Mode: {mode_str} | Forensics + SIEM CEF Active")
     console.print(f"[*] Whitelisted IPs: {', '.join(sorted(ips.whitelist))}")
-    console.print(f"[*] State DB: {db_path} | Alerts: {log_path} (Press Ctrl+C to stop)")
+    console.print(f"[*] State DB: {db_path} | Alerts: {log_path} | CEF: {cef_path} (Press Ctrl+C to stop)")
 
     sniff(iface=interface, prn=on_packet, store=False)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v13.0 Real-Time Streaming IDS/IPS + MITRE ATT&CK + XAI")
+    parser = argparse.ArgumentParser(description="NetSentinel v14.0 Real-Time Streaming IDS/IPS + Forensics + SIEM CEF")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
     parser.add_argument("--window", type=int, default=10, help="ML/SQLite tick interval in seconds")
     parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds")
-    parser.add_argument("--log", default="logs/alerts.jsonl", help="Alert log path")
+    parser.add_argument("--log", default="logs/alerts.jsonl", help="JSONL alert log path")
+    parser.add_argument("--cef-log", default="logs/alerts.cef", help="SIEM CEF log path")
+    parser.add_argument("--syslog-host", default=None, help="Optional remote SIEM Syslog server IP/host")
+    parser.add_argument("--syslog-port", type=int, default=514, help="Remote Syslog UDP port (default: 514)")
     parser.add_argument("--db", default="logs/state.db", help="SQLite state database path")
     parser.add_argument("--threshold", type=int, default=15, help="Unique port scan threshold")
     parser.add_argument("--auto-block", action="store_true", help="Enable Active Defense (IPS) to block HIGH/CRITICAL attackers")
@@ -435,7 +456,18 @@ def main():
         run_calibration(args.interface, args.calibrate)
         return
 
-    run_daemon(args.interface, args.window, args.slow_window, args.log, args.db, args.threshold, args.auto_block)
+    run_daemon(
+        args.interface,
+        args.window,
+        args.slow_window,
+        args.log,
+        args.cef_log,
+        args.db,
+        args.threshold,
+        args.auto_block,
+        args.syslog_host,
+        args.syslog_port,
+    )
 
 
 if __name__ == "__main__":
