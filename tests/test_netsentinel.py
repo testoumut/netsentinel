@@ -1,0 +1,96 @@
+import os
+import tempfile
+from netsentinel.modern_threats import (
+    detect_dns_tunneling,
+    detect_icmp_tunneling,
+    C2BeaconTracker,
+    FloodTracker,
+    BruteForceTracker,
+    LateralMovementTracker,
+    DHCPMonitor,
+)
+from netsentinel.state import StateStore
+from netsentinel.ml_engine import LiveMLEngine
+
+
+def test_dns_tunneling():
+    ok_normal, _ = detect_dns_tunneling("www.google.com.")
+    assert not ok_normal
+    ok_tun, reason = detect_dns_tunneling("a9f8c2e17b4d90e3f1a2c8b7d6e5f4a3b2c1d0e9f8.exfil-c2.com.")
+    assert ok_tun and "DNS Tunneling" in reason
+
+
+def test_icmp_tunneling():
+    ok_normal, _ = detect_icmp_tunneling(b"A" * 56)
+    assert not ok_normal
+    ok_tun, reason = detect_icmp_tunneling(bytes(range(200)))
+    assert ok_tun and "ICMP Tunneling" in reason
+
+
+def test_c2_beaconing():
+    tracker = C2BeaconTracker(min_hits=5, max_jitter_sec=1.0, min_interval_sec=2.0)
+    flagged = False
+    for i in range(5):
+        flagged, _ = tracker.record_and_check("192.168.1.50", "185.10.20.30", ts=1000.0 + i * 5.0)
+    assert flagged
+
+
+def test_syn_and_udp_flood():
+    tracker = FloodTracker(window_sec=5.0, syn_threshold=10, udp_threshold=10)
+    flagged = False
+    for i in range(10):
+        flagged, _ = tracker.record_and_check("10.0.0.5", "SYN", 80, ts=100.0 + i * 0.1)
+    assert flagged
+
+
+def test_brute_force():
+    tracker = BruteForceTracker(window_sec=30.0, threshold=5)
+    flagged = False
+    for i in range(5):
+        flagged, _ = tracker.record_and_check("10.0.0.9", 22, ts=200.0 + i * 1.0)
+    assert flagged
+
+
+def test_lateral_movement():
+    tracker = LateralMovementTracker(window_sec=60.0, host_threshold=4)
+    flagged = False
+    for i in range(4):
+        flagged, _ = tracker.record_and_check("192.168.1.99", f"192.168.1.{10 + i}", 445, ts=300.0 + i)
+    assert flagged
+
+
+def test_dhcp_monitor():
+    mon = DHCPMonitor(starvation_window=10.0, starvation_threshold=5)
+    flagged = False
+    for i in range(5):
+        flagged, _ = mon.record_discover(ts=400.0 + i * 0.2)
+    assert flagged
+
+    rogue1, _ = mon.record_server_reply("aa:bb:cc:dd:ee:01", "192.168.1.1")
+    rogue2, _ = mon.record_server_reply("aa:bb:cc:dd:ee:99", "192.168.1.66")
+    assert not rogue1
+    assert rogue2
+
+
+def test_state_store_slow_scan():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "state.db")
+        store = StateStore(db_path=db)
+        now = 1_700_000_000.0
+        events = [(now, "192.168.1.77", p) for p in range(1, 21)]
+        store.record_events(events)
+        scanners = store.get_slow_scanners(window_sec=999_999_999, port_threshold=15)
+        store.close()
+        assert ("192.168.1.77", 20) in scanners
+
+
+def test_ml_engine_xai():
+    with tempfile.TemporaryDirectory() as tmp:
+        model_path = os.path.join(tmp, "test_iforest.joblib")
+        engine = LiveMLEngine(model_path=model_path)
+        is_anom, score, xai = engine.score_host(
+            pkt_count=120, unique_ports=40, syn_count=115, stealth_count=0, avg_pkt_size=54.0
+        )
+        assert is_anom
+        assert isinstance(score, float)
+        assert len(xai) > 0

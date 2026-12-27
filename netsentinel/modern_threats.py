@@ -1,10 +1,10 @@
 import math
 import statistics
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 
 
-def shannon_entropy(data: str) -> float:
-    """Calculate Shannon entropy of a string (higher = more random/encrypted)."""
+def shannon_entropy(data: str | bytes) -> float:
+    """Calculate Shannon entropy of a string or bytes (higher = more random/encrypted)."""
     if not data:
         return 0.0
     counts = Counter(data)
@@ -13,13 +13,12 @@ def shannon_entropy(data: str) -> float:
 
 
 def detect_dns_tunneling(qname: str, entropy_threshold: float = 3.8, length_threshold: int = 45) -> tuple[bool, str]:
-    """Detect high-entropy or unusually long DNS subdomains used for data exfiltration."""
+    """Detect high-entropy or unusually long DNS subdomains used for data exfiltration (T1071.004)."""
     domain = qname.rstrip(".").lower()
     parts = domain.split(".")
     if len(parts) < 2:
         return False, ""
 
-    # Inspect the subdomain portion (everything before root domain + TLD)
     subdomain = ".".join(parts[:-2]) if len(parts) > 2 else parts[0]
     if len(subdomain) < 12:
         return False, ""
@@ -31,8 +30,19 @@ def detect_dns_tunneling(qname: str, entropy_threshold: float = 3.8, length_thre
     return False, ""
 
 
+def detect_icmp_tunneling(payload: bytes, size_threshold: int = 128, entropy_threshold: float = 3.8) -> tuple[bool, str]:
+    """Detect covert data exfiltration hidden inside ICMP Echo payloads (T1095)."""
+    if not payload:
+        return False, ""
+    length = len(payload)
+    ent = shannon_entropy(payload)
+    if length > size_threshold or (length >= 48 and ent >= entropy_threshold):
+        return True, f"ICMP Tunneling suspected (payload={length}B, entropy={ent:.2f})"
+    return False, ""
+
+
 class C2BeaconTracker:
-    """Track connection timestamps per (src_ip, dst_ip) to detect periodic C2 beaconing."""
+    """Track connection timestamps per (src_ip, dst_ip) to detect periodic C2 beaconing (T1071)."""
 
     def __init__(self, min_hits: int = 6, max_jitter_sec: float = 1.5, min_interval_sec: float = 2.0):
         self.min_hits = min_hits
@@ -44,12 +54,10 @@ class C2BeaconTracker:
         key = (src_ip, dst_ip)
         times = self.history[key]
 
-        # Ignore burst packets within 0.5s of each other (same connection)
         if times and (ts - times[-1]) < 0.5:
             return False, ""
 
         times.append(ts)
-        # Keep last 12 timestamps
         if len(times) > 12:
             times.pop(0)
 
@@ -61,8 +69,123 @@ class C2BeaconTracker:
         jitter = statistics.stdev(intervals) if len(intervals) > 1 else 999.0
 
         if avg_interval >= self.min_interval_sec and jitter <= self.max_jitter_sec:
-            # Reset after flagging to avoid spamming every packet
             self.history[key] = [ts]
             return True, f"C2 Beaconing suspected to {dst_ip} (avg interval={avg_interval:.1f}s, jitter={jitter:.2f}s)"
 
+        return False, ""
+
+
+class FloodTracker:
+    """Detect DoS SYN Flood and UDP Flood bursts targeting a single port (T1498)."""
+
+    def __init__(self, window_sec: float = 5.0, syn_threshold: int = 80, udp_threshold: int = 120):
+        self.window_sec = window_sec
+        self.syn_threshold = syn_threshold
+        self.udp_threshold = udp_threshold
+        self.events: dict[tuple[str, str, int], deque[float]] = defaultdict(deque)
+
+    def record_and_check(self, src_ip: str, proto: str, dport: int, ts: float) -> tuple[bool, str]:
+        key = (src_ip, proto, dport)
+        q = self.events[key]
+        q.append(ts)
+
+        cutoff = ts - self.window_sec
+        while q and q[0] < cutoff:
+            q.popleft()
+
+        threshold = self.syn_threshold if proto == "SYN" else self.udp_threshold
+        if len(q) >= threshold:
+            count = len(q)
+            q.clear()
+            return True, f"DoS {proto} Flood detected on port {dport} ({count} pkts in {self.window_sec:.0f}s)"
+        return False, ""
+
+
+class BruteForceTracker:
+    """Detect rapid authentication attempts on SSH/RDP/FTP/Telnet/VNC ports (T1110)."""
+
+    AUTH_PORTS = {21: "FTP", 22: "SSH", 23: "Telnet", 3389: "RDP", 5900: "VNC"}
+
+    def __init__(self, window_sec: float = 30.0, threshold: int = 12):
+        self.window_sec = window_sec
+        self.threshold = threshold
+        self.events: dict[tuple[str, int], deque[float]] = defaultdict(deque)
+
+    def record_and_check(self, src_ip: str, dport: int, ts: float) -> tuple[bool, str]:
+        if dport not in self.AUTH_PORTS:
+            return False, ""
+
+        key = (src_ip, dport)
+        q = self.events[key]
+        q.append(ts)
+
+        cutoff = ts - self.window_sec
+        while q and q[0] < cutoff:
+            q.popleft()
+
+        if len(q) >= self.threshold:
+            count = len(q)
+            q.clear()
+            svc = self.AUTH_PORTS[dport]
+            return True, f"{svc} Brute-Force suspected on port {dport} ({count} SYN attempts in {self.window_sec:.0f}s)"
+        return False, ""
+
+
+class LateralMovementTracker:
+    """Detect ransomware/worm lateral movement probing SMB/RDP/WinRM across multiple hosts (T1021)."""
+
+    LATERAL_PORTS = {139, 445, 3389, 5985}
+
+    def __init__(self, window_sec: float = 60.0, host_threshold: int = 4):
+        self.window_sec = window_sec
+        self.host_threshold = host_threshold
+        self.targets: dict[str, dict[str, float]] = defaultdict(dict)
+
+    def record_and_check(self, src_ip: str, dst_ip: str, dport: int, ts: float) -> tuple[bool, str]:
+        if dport not in self.LATERAL_PORTS:
+            return False, ""
+
+        host_map = self.targets[src_ip]
+        host_map[dst_ip] = ts
+
+        cutoff = ts - self.window_sec
+        stale = [ip for ip, t in host_map.items() if t < cutoff]
+        for ip in stale:
+            del host_map[ip]
+
+        if len(host_map) >= self.host_threshold:
+            count = len(host_map)
+            host_map.clear()
+            return True, f"Ransomware / Lateral Movement suspected (probed {count} hosts on port {dport} in {self.window_sec:.0f}s)"
+        return False, ""
+
+
+class DHCPMonitor:
+    """Detect DHCP Starvation floods and Rogue DHCP servers on the LAN (T1557)."""
+
+    def __init__(self, starvation_window: float = 10.0, starvation_threshold: int = 15):
+        self.starvation_window = starvation_window
+        self.starvation_threshold = starvation_threshold
+        self.discovers: deque[float] = deque()
+        self.known_servers: set[str] = set()
+
+    def record_discover(self, ts: float) -> tuple[bool, str]:
+        self.discovers.append(ts)
+        cutoff = ts - self.starvation_window
+        while self.discovers and self.discovers[0] < cutoff:
+            self.discovers.popleft()
+
+        if len(self.discovers) >= self.starvation_threshold:
+            count = len(self.discovers)
+            self.discovers.clear()
+            return True, f"DHCP Starvation flood detected ({count} DHCP Discovers in {self.starvation_window:.0f}s)"
+        return False, ""
+
+    def record_server_reply(self, server_mac: str, server_ip: str) -> tuple[bool, str]:
+        if not self.known_servers:
+            self.known_servers.add(server_mac)
+            return False, ""
+        if server_mac not in self.known_servers:
+            self.known_servers.add(server_mac)
+            return True, f"Rogue DHCP Server detected ({server_ip} / MAC {server_mac})"
         return False, ""

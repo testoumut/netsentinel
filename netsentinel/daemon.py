@@ -8,20 +8,28 @@ import subprocess
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
-from scapy.all import sniff, Ether, IP, TCP, ARP, DNS, DNSQR
+from scapy.all import sniff, Ether, IP, TCP, UDP, ICMP, ARP, DNS, DNSQR, DHCP, Raw
 from rich.console import Console
 from rich.table import Table
 from netsentinel.vendor import resolve_vendor, guess_os_from_ttl
 from netsentinel.state import StateStore
 from netsentinel.ml_engine import LiveMLEngine
-from netsentinel.modern_threats import detect_dns_tunneling, C2BeaconTracker
+from netsentinel.modern_threats import (
+    detect_dns_tunneling,
+    detect_icmp_tunneling,
+    C2BeaconTracker,
+    FloodTracker,
+    BruteForceTracker,
+    LateralMovementTracker,
+    DHCPMonitor,
+)
 from netsentinel.ips import ActiveDefenseIPS
 
 console = Console()
 
 
 def _handle_sigint(signum, frame):
-    console.print("\n[bold cyan][*] NetSentinel v11.1 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
+    console.print("\n[bold cyan][*] NetSentinel v13.0 Daemon stopped cleanly (Ctrl+C).[/bold cyan]")
     os._exit(0)
 
 
@@ -57,7 +65,7 @@ def log_alert(log_path: str, alert: dict) -> None:
 
 
 def print_alert_row(alert: dict) -> None:
-    table = Table(title="NetSentinel v11.1 Real-Time IDS/IPS Alert", header_style="bold")
+    table = Table(title="NetSentinel v13.0 Real-Time IDS/IPS Alert", header_style="bold")
     table.add_column("Time (UTC)", style="dim")
     table.add_column("Severity")
     table.add_column("MITRE")
@@ -150,6 +158,10 @@ def run_daemon(
     ml_engine = LiveMLEngine()
     state = StateStore(db_path=db_path)
     c2_tracker = C2BeaconTracker(min_hits=6, max_jitter_sec=1.5)
+    flood_tracker = FloodTracker(window_sec=5.0, syn_threshold=80, udp_threshold=120)
+    brute_tracker = BruteForceTracker(window_sec=30.0, threshold=12)
+    lateral_tracker = LateralMovementTracker(window_sec=60.0, host_threshold=4)
+    dhcp_monitor = DHCPMonitor(starvation_window=10.0, starvation_threshold=15)
     ips = ActiveDefenseIPS(enabled=auto_block)
 
     arp_table = {}
@@ -223,7 +235,36 @@ def run_daemon(
                 )
             arp_table[src_ip] = src_mac
 
-        # 2. Instant DNS Tunneling Check (T1071.004)
+        # 2. Instant Rogue DHCP / DHCP Starvation Check (T1557)
+        if pkt.haslayer(DHCP) and pkt.haslayer(Ether):
+            src_mac = pkt[Ether].src
+            src_ip = pkt[IP].src if pkt.haslayer(IP) else "0.0.0.0"
+            ip_macs[src_ip] = src_mac
+            for opt in pkt[DHCP].options:
+                if isinstance(opt, tuple) and opt[0] == "message-type":
+                    msg_type = opt[1]
+                    if msg_type == 1:  # DHCP Discover
+                        is_starv, reason = dhcp_monitor.record_discover(now_ts)
+                        if is_starv:
+                            emit_alert(src_ip, "CRITICAL", "T1557", reason, cooldown_key="dhcp:starv", cooldown_sec=20, os_override="N/A (DHCP)")
+                    elif msg_type in (2, 5):  # DHCP Offer / ACK
+                        is_rogue, reason = dhcp_monitor.record_server_reply(src_mac, src_ip)
+                        if is_rogue:
+                            emit_alert(src_ip, "CRITICAL", "T1557", reason, cooldown_key=f"dhcp:rogue:{src_mac}", cooldown_sec=30, os_override="N/A (DHCP)")
+                    break
+
+        # 3. Instant ICMP Tunneling Check (T1095)
+        if pkt.haslayer(IP) and pkt.haslayer(ICMP) and pkt.haslayer(Raw):
+            if pkt[ICMP].type in (8, 0):  # Echo Request / Reply
+                src_ip = pkt[IP].src
+                ip_ttls[src_ip] = int(pkt[IP].ttl)
+                if pkt.haslayer(Ether):
+                    ip_macs[src_ip] = pkt[Ether].src
+                is_icmp_tun, reason = detect_icmp_tunneling(bytes(pkt[Raw].load))
+                if is_icmp_tun:
+                    emit_alert(src_ip, "CRITICAL", "T1095", reason, cooldown_key=f"icmp:{src_ip}", cooldown_sec=15)
+
+        # 4. Instant DNS Tunneling Check (T1071.004)
         if pkt.haslayer(IP) and pkt.haslayer(DNS) and pkt.haslayer(DNSQR):
             src_ip = pkt[IP].src
             ip_ttls[src_ip] = int(pkt[IP].ttl)
@@ -237,7 +278,18 @@ def run_daemon(
             except Exception:
                 pass
 
-        # 3. Instant TCP Scan (T1046) + C2 Beaconing (T1071)
+        # 5. Instant UDP Flood Check (T1498)
+        if pkt.haslayer(IP) and pkt.haslayer(UDP):
+            src_ip = pkt[IP].src
+            dport = int(pkt[UDP].dport)
+            ip_ttls[src_ip] = int(pkt[IP].ttl)
+            if pkt.haslayer(Ether):
+                ip_macs[src_ip] = pkt[Ether].src
+            is_uflood, reason = flood_tracker.record_and_check(src_ip, "UDP", dport, now_ts)
+            if is_uflood:
+                emit_alert(src_ip, "CRITICAL", "T1498", reason, cooldown_key=f"uflood:{src_ip}:{dport}", cooldown_sec=20)
+
+        # 6. Instant TCP Scan (T1046), SYN Flood (T1498), Brute-Force (T1110), Lateral Movement (T1021), C2 (T1071)
         if pkt.haslayer(IP) and pkt.haslayer(TCP):
             src_ip = pkt[IP].src
             dst_ip = pkt[IP].dst
@@ -253,11 +305,25 @@ def run_daemon(
             win_bytes[src_ip] += len(pkt)
             db_buffer.append((now_ts, src_ip, dport))
 
-            if flags == 0x02:
+            if flags == 0x02:  # SYN
                 win_syn[src_ip] += 1
+
+                is_sflood, sf_reason = flood_tracker.record_and_check(src_ip, "SYN", dport, now_ts)
+                if is_sflood:
+                    emit_alert(src_ip, "CRITICAL", "T1498", sf_reason, cooldown_key=f"sflood:{src_ip}:{dport}", cooldown_sec=20)
+
+                is_brute, bf_reason = brute_tracker.record_and_check(src_ip, dport, now_ts)
+                if is_brute:
+                    emit_alert(src_ip, "HIGH", "T1110", bf_reason, cooldown_key=f"brute:{src_ip}:{dport}", cooldown_sec=30)
+
+                is_lat, lat_reason = lateral_tracker.record_and_check(src_ip, dst_ip, dport, now_ts)
+                if is_lat:
+                    emit_alert(src_ip, "CRITICAL", "T1021", lat_reason, cooldown_key=f"lat:{src_ip}:{dport}", cooldown_sec=30)
+
                 is_beacon, b_reason = c2_tracker.record_and_check(src_ip, dst_ip, now_ts)
                 if is_beacon:
                     emit_alert(src_ip, "HIGH", "T1071", b_reason, cooldown_key=f"c2:{src_ip}:{dst_ip}", cooldown_sec=60)
+
             elif flags == 0x01:
                 win_fin[src_ip] += 1
             elif flags == 0x29:
@@ -291,7 +357,7 @@ def run_daemon(
                     cooldown_sec=20,
                 )
 
-        # 4. Periodic Tick (SQLite Slow-Scan + Calibrated ML with XAI)
+        # 7. Periodic Tick (SQLite Slow-Scan + Calibrated ML with XAI)
         if now_ts - last_tick >= window_sec:
             last_tick = now_ts
             state.record_events(db_buffer)
@@ -341,7 +407,7 @@ def run_daemon(
             win_xmas.clear()
 
     mode_str = "[bold red]IPS ACTIVE (Auto-Block ON)[/bold red]" if auto_block else "[bold green]IDS (Monitor Only)[/bold green]"
-    console.print(f"[bold green][*] NetSentinel v11.1 started[/bold green] | Interface: {interface} | Mode: {mode_str} | MITRE + XAI: Active")
+    console.print(f"[bold green][*] NetSentinel v13.0 started[/bold green] | Interface: {interface} | Mode: {mode_str} | Full Threat Suite Active")
     console.print(f"[*] Whitelisted IPs: {', '.join(sorted(ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} (Press Ctrl+C to stop)")
 
@@ -349,7 +415,7 @@ def run_daemon(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NetSentinel v11.1 Real-Time Streaming IDS/IPS + MITRE ATT&CK + XAI")
+    parser = argparse.ArgumentParser(description="NetSentinel v13.0 Real-Time Streaming IDS/IPS + MITRE ATT&CK + XAI")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
     parser.add_argument("--window", type=int, default=10, help="ML/SQLite tick interval in seconds")
     parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds")
