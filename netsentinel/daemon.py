@@ -25,7 +25,7 @@ from netsentinel.modern_threats import (
     LateralMovementTracker,
     DHCPMonitor,
 )
-from netsentinel.ips import ActiveDefenseIPS
+from netsentinel.ips import ActiveDefenseIPS, drain_ips_commands
 from netsentinel.forensics import PacketFlightRecorder
 from netsentinel.siem import SIEMExporter
 from netsentinel.correlation import AgentKillChainTracker, DistributedAttackTracker
@@ -428,6 +428,8 @@ def run_daemon(
             state.record_events(db_buffer)
             db_buffer.clear()
             state.prune_old(max_age_sec=3600)
+            for target, msg in drain_ips_commands(ips):
+                console.print(f"[cyan][*] Web IPS command ({target}): {msg}[/cyan]")
             for unblocked in ips.expire_blocks(now_ts):
                 console.print(f"[dim][*] IPS TTL expired: automatically unblocked {unblocked}[/dim]")
 

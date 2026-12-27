@@ -29,6 +29,22 @@ class ActiveDefenseIPS:
         self.block_history: list[float] = []     # timestamps of recent blocks
         self.circuit_open = False
         self._load_state()
+        if self.enabled and not self.dry_run:
+            self._init_firewall()
+
+    def _init_firewall(self) -> None:
+        try:
+            if self.system == "Linux":
+                subprocess.run(["iptables", "-N", "NETSENTINEL"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                chk = subprocess.run(["iptables", "-C", "INPUT", "-j", "NETSENTINEL"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if chk.returncode != 0:
+                    subprocess.run(["iptables", "-I", "INPUT", "1", "-j", "NETSENTINEL"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif self.system == "Darwin":
+                pf_rule = "table <netsentinel_block> persist\nblock drop in quick from <netsentinel_block>\n"
+                subprocess.run(["pfctl", "-e"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["pfctl", "-a", "netsentinel", "-f", "-"], input=pf_rule.encode(), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
 
     def _build_whitelist(self) -> set[str]:
         wl = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
@@ -134,10 +150,6 @@ class ActiveDefenseIPS:
                     stderr=subprocess.DEVNULL,
                 )
             elif self.system == "Linux":
-                subprocess.run(["iptables", "-N", "NETSENTINEL"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                chk = subprocess.run(["iptables", "-C", "INPUT", "-j", "NETSENTINEL"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if chk.returncode != 0:
-                    subprocess.run(["iptables", "-I", "INPUT", "1", "-j", "NETSENTINEL"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(
                     ["iptables", "-I", "NETSENTINEL", "-s", ip, "-j", "DROP"],
                     check=True,
@@ -187,3 +199,39 @@ class ActiveDefenseIPS:
             return "All NetSentinel firewall blocks flushed."
         except Exception as e:
             return f"Flush error: {e}"
+
+
+def enqueue_ips_command(action: str, ip: str | None = None, cmd_path: str = "logs/ips_commands.jsonl") -> None:
+    """Append an IPS command from Web UI for the Daemon (sole IPS authority) to execute."""
+    os.makedirs(os.path.dirname(cmd_path), exist_ok=True)
+    with open(cmd_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"action": action, "ip": ip, "ts": time.time()}) + "\n")
+
+
+def drain_ips_commands(ips: ActiveDefenseIPS, cmd_path: str = "logs/ips_commands.jsonl") -> list[tuple[str, str]]:
+    """Drain and execute queued IPS commands inside the Daemon."""
+    if not os.path.exists(cmd_path):
+        return []
+    results: list[tuple[str, str]] = []
+    with open(cmd_path, "r+", encoding="utf-8") as f:
+        lines = f.readlines()
+        f.seek(0)
+        f.truncate()
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            cmd = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        act = cmd.get("action")
+        ip = cmd.get("ip")
+        if act == "block" and ip:
+            _, msg = ips.block_ip(ip)
+            results.append((ip, msg))
+        elif act == "flush":
+            msg = ips.flush_all_blocks(state_path=ips.state_path)
+            ips.blocked_ips.clear()
+            results.append(("ALL", msg))
+    return results

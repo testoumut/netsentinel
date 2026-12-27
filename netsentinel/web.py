@@ -5,7 +5,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 import uvicorn
-from netsentinel.ips import ActiveDefenseIPS
+from netsentinel.ips import enqueue_ips_command
 
 app = FastAPI(title="NetSentinel")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
@@ -57,16 +57,15 @@ def download_evidence(filename: str, x_api_key: str | None = Header(default=None
 @app.post("/api/block/{ip}")
 def block_ip(ip: str, x_api_key: str | None = Header(default=None)):
     require_auth(x_api_key)
-    ips = ActiveDefenseIPS(enabled=True)
-    ok, msg = ips.block_ip(ip)
-    return {"ok": ok, "message": msg}
+    enqueue_ips_command("block", ip)
+    return {"ok": True, "message": f"Queued block for {ip} (daemon authority)"}
 
 
 @app.post("/api/unblock-all")
 def unblock_all(x_api_key: str | None = Header(default=None)):
     require_auth(x_api_key)
-    msg = ActiveDefenseIPS.flush_all_blocks()
-    return {"ok": True, "message": msg}
+    enqueue_ips_command("flush")
+    return {"ok": True, "message": "Queued firewall flush (daemon authority)"}
 
 
 HTML_PAGE = """<!DOCTYPE html>

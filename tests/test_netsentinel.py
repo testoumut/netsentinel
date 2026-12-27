@@ -265,3 +265,23 @@ def test_dhcp_catches_spoofed_ip_with_different_mac():
     ok2, reason = mon.record_server_reply("de:ad:be:ef:00:01", "192.168.1.1")
     assert not ok1
     assert ok2 and "spoofing" in reason
+
+
+def test_ips_single_authority_command_queue():
+    from netsentinel.ips import ActiveDefenseIPS, enqueue_ips_command, drain_ips_commands
+    with tempfile.TemporaryDirectory() as tmp:
+        state_file = os.path.join(tmp, "blocked.json")
+        cmd_file = os.path.join(tmp, "ips_commands.jsonl")
+        ips = ActiveDefenseIPS(enabled=True, max_blocks_per_hour=2, state_path=state_file, dry_run=True)
+
+        # Simulate Web UI queueing 3 blocks -> Daemon enforces circuit breaker (limit 2)
+        enqueue_ips_command("block", "203.0.113.1", cmd_path=cmd_file)
+        enqueue_ips_command("block", "203.0.113.2", cmd_path=cmd_file)
+        enqueue_ips_command("block", "203.0.113.3", cmd_path=cmd_file)
+
+        results = drain_ips_commands(ips, cmd_path=cmd_file)
+        assert len(results) == 3
+        assert "BLOCKED" in results[0][1]
+        assert "BLOCKED" in results[1][1]
+        assert "CIRCUIT BREAKER" in results[2][1]
+        assert "203.0.113.1" in ips.blocked_ips and "203.0.113.3" not in ips.blocked_ips
