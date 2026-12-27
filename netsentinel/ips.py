@@ -93,7 +93,7 @@ class ActiveDefenseIPS:
                 data = json.load(f)
             if isinstance(data, dict) and "blocked_ips" in data:
                 self.blocked_ips = {k: float(v) for k, v in data.get("blocked_ips", {}).items()}
-                self.block_timestamps = deque(float(t) for t in data.get("block_timestamps", []))
+                self.block_history = [float(t) for t in data.get("block_timestamps", [])]
             elif isinstance(data, dict):
                 self.blocked_ips = {k: float(v) for k, v in data.items()}
         except Exception as exc:
@@ -106,7 +106,7 @@ class ActiveDefenseIPS:
             os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
             payload = {
                 "blocked_ips": self.blocked_ips,
-                "block_timestamps": list(self.block_timestamps),
+                "block_timestamps": list(self.block_history),
             }
             with open(self.state_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
