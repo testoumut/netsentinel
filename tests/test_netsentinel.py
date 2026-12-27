@@ -206,3 +206,36 @@ def test_config_loader_defaults_and_override():
         cfg = load_config(cfg_path)
         assert cfg["trusted_dhcp_servers"] == ["10.0.0.1"]
         assert cfg["ips_block_ttl_sec"] == 300
+
+
+def test_tls_sni_ja4_and_tunnel_detection():
+    import struct
+    from netsentinel.flows import FlowTable
+
+    host = b"c2-node.trycloudflare.com"
+    sni_entry = b"\x00" + struct.pack("!H", len(host)) + host
+    sni_list = struct.pack("!H", len(sni_entry)) + sni_entry
+    ext_sni = struct.pack("!HH", 0x0000, len(sni_list)) + sni_list
+    extensions = struct.pack("!H", len(ext_sni)) + ext_sni
+
+    ciphers = struct.pack("!HHH", 4, 0x1301, 0x1302)  # TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384
+    body = b"\x03\x03" + (b"\x00" * 32) + b"\x00" + ciphers + b"\x01\x00" + extensions
+    handshake = b"\x01" + len(body).to_bytes(3, "big") + body
+    tls_record = b"\x16\x03\x01" + struct.pack("!H", len(handshake)) + handshake
+
+    ft = FlowTable()
+    rec, alerts = ft.update("192.168.1.50", "104.16.1.1", 54321, 443, "TCP", len(tls_record), 1000.0, tls_record)
+    assert rec.sni == "c2-node.trycloudflare.com"
+    assert rec.ja4 and rec.ja4.startswith("t12d0201_")
+    assert len(alerts) == 1 and alerts[0][1] == "T1572"
+
+
+def test_bidirectional_flow_exfiltration():
+    from netsentinel.flows import FlowTable
+
+    ft = FlowTable(exfil_bytes_threshold=1000, exfil_ratio_threshold=5.0)
+    ft.update("10.0.0.5", "198.51.100.8", 40000, 443, "TCP", 100, 1000.0)
+    ft.update("198.51.100.8", "10.0.0.5", 443, 40000, "TCP", 50, 1000.1)
+    rec, alerts = ft.update("10.0.0.5", "198.51.100.8", 40000, 443, "TCP", 1200, 1000.2)
+    assert rec.bytes_out == 1300 and rec.bytes_in == 50
+    assert len(alerts) == 1 and alerts[0][1] == "T1567"

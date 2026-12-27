@@ -30,6 +30,7 @@ from netsentinel.forensics import PacketFlightRecorder
 from netsentinel.siem import SIEMExporter
 from netsentinel.correlation import AgentKillChainTracker, DistributedAttackTracker
 from netsentinel.config import load_config
+from netsentinel.flows import FlowTable
 
 console = Console()
 
@@ -183,6 +184,7 @@ def run_daemon(
     siem = SIEMExporter(cef_log_path=cef_path, syslog_host=syslog_host, syslog_port=syslog_port)
     killchain_tracker = AgentKillChainTracker(window_sec=120.0, min_stages=3)
     dist_tracker = DistributedAttackTracker(window_sec=15.0, min_sources=5, min_total_pkts=50)
+    flow_table = FlowTable(max_flows=5000)
 
     arp_table = {}
     ip_macs = {}
@@ -350,8 +352,13 @@ def run_daemon(
             if pkt.haslayer(Ether):
                 ip_macs[src_ip] = pkt[Ether].src
 
+            sport = int(pkt[TCP].sport)
             dport = int(pkt[TCP].dport)
             flags = int(pkt[TCP].flags)
+            tcp_payload = bytes(pkt[Raw].load) if pkt.haslayer(Raw) else b""
+            _, flow_alerts = flow_table.update(src_ip, dst_ip, sport, dport, "TCP", len(pkt), now_ts, tcp_payload)
+            for sev, mitre_code, reason in flow_alerts:
+                emit_alert(src_ip, sev, mitre_code, reason, cooldown_key=f"flow:{src_ip}:{dst_ip}:{mitre_code}", cooldown_sec=60)
 
             win_ports[src_ip].add(dport)
             win_pkts[src_ip] += 1
