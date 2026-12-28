@@ -304,6 +304,11 @@ class NetSentinelDaemon:
             mad_threshold=resolved_policy.ml_mad_threshold,
             max_reject_fraction=resolved_policy.ml_max_reject_fraction,
             min_retained_samples=resolved_policy.ml_min_retained_samples,
+            fpr_budget_alpha=resolved_policy.ml_fpr_budget,
+            ensemble_weight=resolved_policy.ml_ensemble_weight,
+            drift_psi_moderate=resolved_policy.drift_psi_moderate,
+            drift_psi_severe=resolved_policy.drift_psi_severe,
+            drift_ks_threshold=resolved_policy.drift_ks_threshold,
         )
         self.state = StateStore(db_path=db_path)
         self.c2_tracker = C2BeaconTracker(
@@ -555,7 +560,7 @@ class NetSentinelDaemon:
             if self.enable_console:
                 console.print(f"[yellow][!] Alert queue overflow (dropped={self.dropped_alerts})[/yellow]")
 
-        if mitre != "KILL-CHAIN":
+        if mitre not in ("KILL-CHAIN", "DRIFT"):
             is_chain, chain_reason = self.killchain_tracker.record_alert(src_ip, mitre, now_ts)
             if is_chain:
                 self.emit_alert(
@@ -587,6 +592,30 @@ class NetSentinelDaemon:
             pkt_count = self.win_pkts[src_ip]
             avg_size = self.win_bytes[src_ip] / pkt_count if pkt_count else 0.0
             stealth_count = self.win_fin[src_ip] + self.win_xmas[src_ip]
+
+            if pkt_count > 0:
+                drift_report = self.ml_engine.observe_drift([
+                    float(pkt_count),
+                    float(len(ports)),
+                    self.win_syn[src_ip] / pkt_count,
+                    stealth_count / pkt_count,
+                    float(avg_size),
+                ])
+                if drift_report is not None and drift_report.status in ("MODERATE_DRIFT", "SEVERE_DRIFT"):
+                    feats = ", ".join(drift_report.drifted_features) or "multi-feature"
+                    recal_note = " — recalibration recommended" if drift_report.recalibration_recommended else ""
+                    self.emit_alert(
+                        "0.0.0.0",  # nosec B104
+                        "MEDIUM",
+                        "DRIFT",
+                        f"ML Concept Drift ({drift_report.status}: max_psi={drift_report.max_psi:.3f}, "
+                        f"max_ks={drift_report.max_ks:.3f}, features=[{feats}]){recal_note}",
+                        cooldown_key="ml:concept_drift",
+                        cooldown_sec=300,
+                        os_override="N/A (ML Telemetry)",
+                        now_ts=now_ts,
+                        allow_auto_block=False,
+                    )
 
             if len(ports) <= 2 and self.win_syn[src_ip] <= 3 and stealth_count == 0:
                 continue

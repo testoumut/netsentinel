@@ -80,6 +80,11 @@ class PolicyConfig:
     ml_mad_threshold: float = 4.0
     ml_max_reject_fraction: float = 0.25
     ml_min_retained_samples: int = 20
+    ml_fpr_budget: float = 0.05
+    ml_ensemble_weight: float = 0.5
+    drift_psi_moderate: float = 0.10
+    drift_psi_severe: float = 0.25
+    drift_ks_threshold: float = 0.20
 
     def validate(self) -> "PolicyConfig":
         if self.profile not in POLICY_PROFILES:
@@ -138,6 +143,9 @@ class PolicyConfig:
             "flow_idle_timeout_sec",
             "killchain_window_sec",
             "ml_mad_threshold",
+            "drift_psi_moderate",
+            "drift_psi_severe",
+            "drift_ks_threshold",
         )
         for name in positive_floats:
             val = getattr(self, name)
@@ -160,6 +168,14 @@ class PolicyConfig:
             raise ValueError(
                 f"Policy field 'ml_max_reject_fraction' must be in [0, 0.5), got {self.ml_max_reject_fraction!r}"
             )
+        if not (0.0 < float(self.ml_fpr_budget) < 0.5):
+            raise ValueError(f"Policy field 'ml_fpr_budget' must be in (0, 0.5), got {self.ml_fpr_budget!r}")
+        if not (0.0 <= float(self.ml_ensemble_weight) <= 1.0):
+            raise ValueError(f"Policy field 'ml_ensemble_weight' must be in [0, 1], got {self.ml_ensemble_weight!r}")
+        if float(self.drift_psi_severe) < float(self.drift_psi_moderate):
+            raise ValueError("Policy field 'drift_psi_severe' must be >= 'drift_psi_moderate'")
+        if not (0.0 < float(self.drift_ks_threshold) <= 1.0):
+            raise ValueError(f"Policy field 'drift_ks_threshold' must be in (0, 1], got {self.drift_ks_threshold!r}")
         if not isinstance(self.trusted_dhcp_servers, list) or not all(
             isinstance(s, str) for s in self.trusted_dhcp_servers
         ):
@@ -210,6 +226,7 @@ POLICY_PROFILES: dict[str, dict[str, Any]] = {
         "exfil_bytes_threshold": 5_000_000,
         "exfil_ratio_threshold": 8.0,
         "ml_mad_threshold": 3.5,
+        "ml_fpr_budget": 0.02,
     },
     "lab": {
         "profile": "lab",
