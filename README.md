@@ -1,6 +1,6 @@
 # NetSentinel
 
-**NetSentinel** (`v0.4.0`) is a locally-hosted, real-time Network Detection & Response (NDR) and Active Defense (IPS) engine built in Python. It combines event-driven packet inspection, SQLite sliding-window memory, self-calibrating Machine Learning with Z-score baseline-deviation attribution (XAI), MITRE ATT&CK mapping, forensic PCAP capture, rotating SIEM CEF/Syslog export, thread-safe firewall blocking, and a high-density Web SOC console.
+**NetSentinel** (`v0.5.0`) is a locally-hosted, real-time Network Detection & Response (NDR) and Active Defense (IPS) engine built in Python. It combines event-driven packet inspection, SQLite sliding-window memory, poisoning-resistant Machine Learning (`RobustScaler` + Median/MAD outlier-trimmed calibration + Modified Z-score XAI), MITRE ATT&CK mapping, forensic PCAP capture, rotating SIEM CEF/Syslog export, thread-safe firewall blocking, and a high-density Web SOC console.
 
 ## Key Capabilities
 
@@ -19,9 +19,9 @@
 - **Production-Safe Active Defense (IPS):** Automatic firewall blocking via `pfctl` (macOS, `netsentinel` anchor) and `iptables` (Linux, `NETSENTINEL` chain) with OS-detected gateway/localhost whitelisting, **TTL auto-unblock** (verified before state removal), **atomic persistent state**, **Circuit Breaker**, **spoofable-MITRE auto-block guard**, and crash-safe locked disk spillover (`ips_commands.jsonl` + `.processing` recovery).
 - **Forensic PCAP Flight Recorder & Rotating Logs:** In-memory ring buffer dumps `.pcap` evidence to `logs/evidence/` on `HIGH`/`CRITICAL` alerts; `alerts.jsonl` and `alerts.cef` rotate by size/backup count (`10 MiB x 5` default).
 - **SIEM Integration:** Exports alerts in Splunk/Sentinel-compatible **CEF** (`logs/alerts.cef`) with optional UDP Syslog forwarding (`--syslog-host`).
-- **Self-Calibrating ML + Explainable AI (XAI):** `StandardScaler` + `IsolationForest` pipeline with calibration/live window parity (`--window` shared between `--calibrate` and live scoring), explicit reporting on synthetic fallback, and Z-score baseline-deviation explanations (`Baseline deviation: syn_ratio (+14.5σ)`).
+- **Poisoning-Resistant ML + Explainable AI (XAI):** `RobustScaler` + `IsolationForest` pipeline with calibration/live window parity (`--window` shared between `--calibrate` and live scoring), square-root stabilized Median/MAD outlier-trimmed calibration (resisting **5%–20%** scan poisoning while emitting `calibration_warning` telemetry), explicit reporting on synthetic fallback, Modified Z-score baseline-deviation explanations (`Baseline deviation: syn_ratio (+12.1σ), unique_ports (+6.7σ)`), and backwards-compatible loading of legacy `v0.4.0` artifacts.
 - **Authenticated Web SOC Console:** High-density engineering UI (`http://127.0.0.1:8000`) with bounded tail reads (`tail_jsonl`), live filtering, MITRE ATT&CK links, path-guarded `.pcap` downloads, and `X-API-Key` protected IPS actions routed through the daemon command queue.
-- **Research Benchmark, Adversarial Replay & Stress Suite:** Cross-capture CIC-IDS2017 / UNSW-NB15 evaluation (`benchmarks/run_benchmark.py` -> [`EVALUATION.md`](EVALUATION.md)), deterministic adversarial PCAP fixtures (`sample_pcaps/`), ML poisoning/evasion tests, and `53,887 events/sec` engine stress benchmarks (`benchmarks/stress_test.py`).
+- **Research Benchmark, Adversarial Replay & Stress Suite:** Cross-capture CIC-IDS2017 / UNSW-NB15 evaluation (`benchmarks/run_benchmark.py` -> [`EVALUATION.md`](EVALUATION.md)), deterministic adversarial PCAP fixtures (`sample_pcaps/`), A/B ML poisoning/evasion red-team tests, CI quality gates (`py_compile`, `ruff`, `bandit`, `pytest`), and engine stress benchmarks (`benchmarks/stress_test.py`).
 
 ## Quick Start
 
@@ -38,7 +38,7 @@ Run during clean, normal LAN activity using the same `--window` interval you pla
 sudo ./venv/bin/python -m netsentinel.daemon -i en0 --calibrate 60 --window 10
 ```
 
-> **Note:** If zero or fewer than 30 real TCP host profiles are captured, NetSentinel explicitly reports synthetic baseline fallback/augmentation rather than pretending it trained purely on live traffic.
+> **Note:** NetSentinel trims extreme outlier windows via Median/MAD filtering before fitting, logs `rejected_outlier_windows` and `calibration_warning` if >=4% of windows are rejected (or if the 25% rejection cap is hit), and explicitly reports synthetic baseline fallback/augmentation if fewer than 30 real profiles are captured.
 
 ### 2. Launch Full Stack (Daemon + Web SOC Console)
 
@@ -59,13 +59,13 @@ docker compose up --build
 ### 4. Tests, Adversarial Replay & Benchmarks (Rootless)
 
 ```bash
-# Run full 51-test suite (unit, hardening, adversarial PCAP replay, ML red-team, concurrency, benchmark)
+# Run full 53-test suite (unit, hardening, adversarial PCAP replay, A/B ML red-team, concurrency, benchmark)
 ./venv/bin/pytest -v
 
 # Bytecode syntax check
-./venv/bin/python -m py_compile netsentinel/*.py benchmarks/*.py tests/*.py
+./venv/bin/python -m py_compile netsentinel/*.py benchmarks/*.py tests/*.py sample_pcaps/*.py
 
-# Throughput & RAM stress test (~53.9k events/sec, ~11.1 MB peak RAM)
+# Throughput & RAM stress test (~46k–54k events/sec, ~11.1 MB peak RAM)
 ./venv/bin/python benchmarks/stress_test.py
 
 # Single-capture or cross-capture CIC-IDS2017 benchmark
@@ -78,11 +78,11 @@ docker compose up --build
 ## Threat Model & Limitations
 
 - **Packet-Level Visibility Only:** `BruteForceTracker` (`T1110`) detects TCP SYN connection bursts to authentication ports, not application-layer failed logins inside encrypted TLS/SSH sessions.
-- **Calibration Integrity:** As measured in [`EVALUATION.md`](EVALUATION.md), poisoning as little as 5% of `--calibrate` profiles with scan-like traffic shifts `StandardScaler` variance and causes Isolation Forest evasion; calibrate only on trusted baseline traffic.
-- **Stealth & Distributed Evasion:** Adversaries staying strictly below per-IP/per-window thresholds (short `<20`-char DNS labels, `<48B` ICMP chunks, high-jitter C2 beacons `>1.5s` stdev, chaff-padded exfiltration `<10x` ratio, or low-and-slow multi-source scans) are documented blind spots in [`EVALUATION.md`](EVALUATION.md).
+- **Calibration Poisoning Breakdown Point:** As measured in [`EVALUATION.md`](EVALUATION.md), `RobustScaler` + MAD trimming neutralizes **5%–20%** calibration poisoning (`100%` of poisoned scan windows rejected, held-out varied benign FPR `4.50%`), but hits its principled `25%` rejection floor at **30% poisoning** (evasion occurs while emitting a `"Rejection cap reached"` warning). Calibrate on trusted baseline traffic whenever possible.
+- **Stealth & Distributed Evasion:** Adversaries staying strictly below per-IP/per-window thresholds (short `<20`-char DNS labels, `<48B` ICMP chunks, high-jitter C2 beacons `>1.5s` stdev, chaff-padded exfiltration `<10x` ratio, ML mimicry padding large ACKs, or low-and-slow multi-source scans) are documented blind spots in [`EVALUATION.md`](EVALUATION.md).
 - **Platform Requirements:** Live packet sniffing and OS firewall enforcement require elevated privileges (`sudo`) on macOS (`en0`, `pfctl`) or Linux (`eth0`/`wlan0`, `iptables`); all automated tests run rootless using mocks, fixtures, and `dry_run=True`.
 
 ## Further Reading
 
-- [`EVALUATION.md`](EVALUATION.md) — Measured CIC-IDS2017 single/cross-capture benchmarks, adversarial PCAP replay precision/recall/FPR, ML calibration poisoning results, and stress metrics.
+- [`EVALUATION.md`](EVALUATION.md) — Measured CIC-IDS2017 single/cross-capture benchmarks, adversarial PCAP replay precision/recall/FPR, Before vs. After ML calibration poisoning table, benign FPR guard, and stress metrics.
 - [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md) — Live Kali Linux -> macOS validation results, SIEM CEF samples, and field engineering notes.

@@ -1,6 +1,6 @@
-# NetSentinel v0.4.0 Evaluation, Red-Team & Benchmark Report
+# NetSentinel v0.5.0 Evaluation, Red-Team & Benchmark Report
 
-All metrics below are directly measured on the `v0.4.0` codebase (`51/51` passing tests in `pytest -v`, Python 3.12, macOS/Darwin).
+All metrics below are directly measured on the `v0.5.0` codebase (`53/53` passing tests in `pytest -v`, Python 3.12, macOS/Darwin).
 
 ## 1. CIC-IDS2017 ML Benchmarks (`benchmarks/run_benchmark.py`)
 
@@ -57,28 +57,38 @@ Five deterministic PCAP scenarios replayed directly through `NetSentinelDaemon.p
 
 ---
 
-## 3. ML Red-Team: Calibration Poisoning & Feature Evasion (`tests/test_ml_redteam.py`)
+## 3. ML Red-Team: Before (`v0.4.0`) vs. After (`v0.5.0`) Calibration Poisoning (`tests/test_ml_redteam.py`)
 
-Measured on `LiveMLEngine` calibrated with 200 clean LAN profiles (`window_sec=10`, `contamination=0.01`), evaluating a stealth port-scan probe (`pkt_count=35, unique_ports=12, syn_count=30, avg_pkt_size=60B`):
+Measured on `LiveMLEngine` calibrated with 200 clean LAN profiles (`window_sec=10`, `contamination=0.01`), evaluating the identical stealth port-scan probe (`pkt_count=35, unique_ports=12, syn_count=30, avg_pkt_size=60B`) under `legacy` (`StandardScaler`, untrimmed) vs. `hardened` (`RobustScaler` + square-root stabilized Median/MAD trimming at `mad_threshold=4.0`, `max_reject_fraction=0.25`, Modified Z-score XAI):
 
-| Calibration Poison Ratio | Poisoned Profiles Added | Flagged Anomaly? | Decision Score | `unique_ports` Z-score | `syn_ratio` Z-score |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| **0% (Clean)** | 0 | **Yes** | `-0.015` | `+12.56σ` | `+14.54σ` |
-| **5%** | 10 | **No (Evaded)** | `+0.043` | `+3.78σ` | `+4.25σ` |
-| **15%** | 35 | **No (Evaded)** | `+0.080` | `+2.14σ` | `+2.33σ` |
-| **30%** | 85 | **No (Evaded)** | `+0.094` | `+1.35σ` | `+1.48σ` |
+| Poison Ratio | Poisoned / Total | Legacy `v0.4.0` Verdict (Score) | Legacy XAI (`ports`, `syn`) | Hardened `v0.5.0` Verdict (Score) | Hardened XAI (`ports`, `syn`) | Rejected Windows | Warning |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **0% (Clean)** | `0 / 200` | **Detected** (`-0.015`) | `+12.56σ`, `+14.54σ` | **Detected** (`-0.015`) | `+6.74σ`, `+12.06σ` | `0 / 200` | No |
+| **5%** | `10 / 210` | **Evaded** (`+0.043`) | `+3.78σ`, `+4.25σ` | **Detected** (`-0.015`) | `+6.74σ`, `+12.06σ` | `10 / 210` | **Yes** |
+| **10%** | `22 / 222` | **Evaded** (`+0.072`) | `+2.72σ`, `+2.94σ` | **Detected** (`-0.015`) | `+6.74σ`, `+12.06σ` | `22 / 222` | **Yes** |
+| **15%** | `35 / 235` | **Evaded** (`+0.080`) | `+2.14σ`, `+2.33σ` | **Detected** (`-0.015`) | `+6.74σ`, `+12.06σ` | `35 / 235` | **Yes** |
+| **20%** | `50 / 250` | **Evaded** (`+0.093`) | `+1.81σ`, `+1.93σ` | **Detected** (`-0.015`) | `+6.74σ`, `+12.06σ` | `50 / 250` | **Yes** |
+| **30%** | `85 / 285` | **Evaded** (`+0.094`) | `+1.35σ`, `+1.48σ` | **Evaded** (`+0.040`) | `+6.74σ`, `+11.18σ` | `71 / 285` *(25% cap)* | **Yes (Cap)** |
 
-### Documented Threat Model & Blind Spots
-1. **Calibration Poisoning Risk:** Because `LiveMLEngine` uses `contamination=0.01` on raw captured profiles, just **5%** attacker-injected scan profiles during `--calibrate` shifts `StandardScaler` variance enough to drop `syn_ratio` from `+14.54σ` to `+4.25σ` and flip the Isolation Forest verdict to normal (`+0.043`). **Mitigation guidance:** Run `--calibrate` only on a vetted, quiet LAN window and inspect the printed `calibration_source` / profile counts.
-2. **Threshold-Hugging & Mimicry:** Traffic staying strictly below heuristic boundaries (`<80` SYNs/5s, `<12` auth SYNs/30s, `<15` unique ports per IP, `<20`-char DNS labels, `<48B` ICMP payloads, high-jitter C2 `>1.5s` stdev, or outbound exfiltration padded with inbound chaff to keep ratio `<10x`) evades deterministic rules.
-3. **Low-and-Slow Distributed Scans:** Splitting probes across many source IPs (`<15` ports per source IP and `<50` SYNs/15s aggregate) evades per-IP slow-scan tracking and rapid distributed flood detection.
-4. **Periodic Scans & C2 Overlap:** Strictly periodic port scans against one target IP (e.g., 1 probe every `15.0s`, `0.00s` jitter) can trigger both `T1595.001` and `T1071` simultaneously.
+### Clean Varied Benign LAN FPR Guard (`400` train -> `400` held-out test)
+Multi-modal benign LAN workload (65% browsing, 20% high-volume video streaming/downloads up to 220 pkts, 10% multi-tab HTTPS bursts, 5% DNS/control):
+
+| Engine Mode | Raw Samples | Rejected Windows | Retained Samples | Calibration Warning | Held-Out Benign FPR |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Legacy `v0.4.0` (`StandardScaler`) | 400 | `0` (0.0%) | 400 | No | **0.0225** (`9 / 400`) |
+| Hardened `v0.5.0` (`RobustScaler` + MAD) | 400 | `10` (2.5%) | 390 | No | **0.0450** (`18 / 400`) |
+
+### Documented Threat Model, Breakdown Point & Residual Blind Spots
+1. **Poisoning Breakdown Point (>25% Contamination):** `LiveMLEngine` enforces `max_reject_fraction = 0.25` (aligned with `RobustScaler`'s 25% IQR breakdown point) so legitimate bursty calibration sets are never over-pruned. Consequently, the engine cleanly neutralizes **5%–20%** calibration poisoning (`-0.015` score, `100%` of injected scan windows rejected), but breaks down at **30% poisoning** (`71/285` capped, leaving 14 poisoned windows in training) while emitting an explicit `"Rejection cap reached"` `calibration_warning`.
+2. **Robustness vs. Benign FPR Trade-Off:** On heavy-tailed multi-modal benign traffic, MAD trimming rejects `2.5%` of extreme benign streaming windows, shifting held-out benign FPR modestly from `2.25%` to `4.50%` (still bounded `<5%`).
+3. **Threshold-Hugging & Mimicry:** Traffic staying strictly below heuristic boundaries (`<80` SYNs/5s, `<12` auth SYNs/30s, `<15` unique ports per IP, `<20`-char DNS labels, `<48B` ICMP payloads, high-jitter C2 `>1.5s` stdev, outbound exfiltration padded with inbound chaff `<10x` ratio, or ML mimicry padding large ACKs to mask low-rate probes) evades detection.
+4. **Low-and-Slow Distributed Scans & C2 Overlap:** Splitting probes across many source IPs (`<15` ports per source IP and `<50` SYNs/15s aggregate) evades per-IP slow-scan and rapid distributed flood tracking; strictly periodic single-target scans (`0.00s` jitter) can trigger both `T1595.001` and `T1071`.
 
 ---
 
 ## 4. Engine Throughput & Concurrency Stress (`benchmarks/stress_test.py` + `tests/test_stress_concurrency.py`)
 
-- **Core Threat Engine Throughput:** `50,000` multi-detector events in `0.93s` (**53,887 events/sec**), peak traced RAM **11.10 MB**.
+- **Core Threat Engine Throughput:** `50,000` multi-detector events in `~0.9–1.1s` (**46k–54k events/sec**), peak traced RAM **11.10 MB**.
 - **Concurrency & Crash Resilience (Verified via `pytest`):**
   - Simultaneous `alert_queue` and `ips_queue` saturation with disk spillover (`enqueue_ips_command`) drains all 40 spilled blocks cleanly.
   - 6 concurrent writer threads vs. 3 concurrent drainer threads (90 IPS commands) complete with zero lost commands, zero leftover `.tmp`/`.processing` files, and clean mid-drain crash recovery.
@@ -90,7 +100,7 @@ Measured on `LiveMLEngine` calibrated with 200 clean LAN profiles (`window_sec=1
 ## 5. Reproduction Commands
 
 ```bash
-# Full automated test suite (51 tests, rootless)
+# Full automated test suite (53 tests, rootless)
 ./venv/bin/pytest -v
 
 # Regenerate adversarial PCAP fixtures
