@@ -1,0 +1,41 @@
+{
+  "source": "netsentinel_lab_iocs",
+  "description": "Synthetic RFC 5737 / RFC 2606 documentation-range IOC feed for deterministic testing and rootless demos.",
+  "indicators": [
+    {
+      "type": "ip",
+      "value": "198.51.100.77",
+      "threat": "Lab Simulated C2 Callback Server",
+      "mitre": "T1071",
+      "severity": "HIGH"
+    },
+    {
+      "type": "cidr",
+      "value": "203.0.113.0/24",
+      "threat": "Lab Simulated Recon & Scanning Subnet",
+      "mitre": "T1595",
+      "severity": "MEDIUM"
+    },
+    {
+      "type": "domain",
+      "value": "malicious-lab.test",
+      "threat": "Lab Simulated C2 Staging Domain",
+      "mitre": "T1071.004",
+      "severity": "CRITICAL"
+    },
+    {
+      "type": "sni",
+      "value": "c2.evil.invalid",
+      "threat": "Lab Simulated Encrypted C2 SNI",
+      "mitre": "T1071.001",
+      "severity": "HIGH"
+    },
+    {
+      "type": "ja3",
+      "value": "e7d705a3286e19ea42f587b344ee6865",
+      "threat": "Lab Simulated Implant TLS JA3 Fingerprint",
+      "mitre": "T1071.001",
+      "severity": "HIGH"
+    }
+  ]
+}

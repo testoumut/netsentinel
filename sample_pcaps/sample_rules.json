@@ -1,0 +1,62 @@
+{
+  "rules": [
+    {
+      "id": "NS-CUSTOM-001",
+      "name": "High-Risk Reverse-Shell Listener Port",
+      "enabled": true,
+      "event_types": ["packet", "flow", "alert"],
+      "severity": "HIGH",
+      "mitre": "T1059",
+      "cooldown_sec": 60,
+      "match": {
+        "all": [
+          {"field": "dst_port", "op": "in", "value": [4444, 5555, 8443]}
+        ]
+      }
+    },
+    {
+      "id": "NS-CUSTOM-002",
+      "name": "Suspicious Lab Staging Domain Query",
+      "enabled": true,
+      "event_types": ["dns", "packet"],
+      "severity": "HIGH",
+      "mitre": "T1071.004",
+      "cooldown_sec": 30,
+      "match": {
+        "all": [
+          {"field": "dns.rrname", "op": "endswith", "value": ".staging-lab.test"}
+        ]
+      }
+    },
+    {
+      "id": "NS-CUSTOM-003",
+      "name": "Suspicious Implant HTTP User-Agent",
+      "enabled": true,
+      "event_types": ["http"],
+      "severity": "CRITICAL",
+      "mitre": "T1071.001",
+      "cooldown_sec": 60,
+      "match": {
+        "any": [
+          {"field": "http.http_user_agent", "op": "icontains", "value": "evil-beacon"},
+          {"field": "http.http_user_agent", "op": "regex", "value": "(?i)(meterpreter|cobaltstrike)"}
+        ]
+      }
+    },
+    {
+      "id": "NS-CUSTOM-004",
+      "name": "Suricata Exploit Signature Escalation",
+      "enabled": true,
+      "event_types": ["alert"],
+      "severity": "CRITICAL",
+      "mitre": "T1190",
+      "cooldown_sec": 60,
+      "match": {
+        "all": [
+          {"field": "alert.severity", "op": "lte", "value": 1},
+          {"field": "alert.signature", "op": "regex", "value": "(?i)(exploit|shellcode|ransomware)"}
+        ]
+      }
+    }
+  ]
+}
