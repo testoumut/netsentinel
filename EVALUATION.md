@@ -1,6 +1,6 @@
-# NetSentinel v0.5.0 Evaluation, Red-Team & Benchmark Report
+# NetSentinel v0.6.0 Evaluation, Red-Team & Benchmark Report
 
-All metrics below are directly measured on the `v0.5.0` codebase (`53/53` passing tests in `pytest -v`, Python 3.12, macOS/Darwin).
+All metrics below are directly measured on the `v0.6.0` codebase (`58/58` passing tests in `pytest -v`, Python 3.12, macOS/Darwin).
 
 ## 1. CIC-IDS2017 ML Benchmarks (`benchmarks/run_benchmark.py`)
 
@@ -33,35 +33,44 @@ All metrics below are directly measured on the `v0.5.0` codebase (`53/53` passin
 ### Ablation & Generalization Takeaways
 - **Curse of Dimensionality:** Unsupervised Isolation Forest degrades on raw 78-feature CIC-IDS2017 flows due to noisy/zero-heavy dimensions.
 - **Core Feature Selection + Log-Scaling:** Restricting to 11 domain-relevant flow features with `log1p` + `RobustScaler` lifts PortScan ROC-AUC from `0.5286` to `0.9275` and Cross-Capture F1 from `0.2902` to `0.3500` without attack labels.
-- **Cross-Attack Degradation:** Random Forest drops from `0.9998` F1 (in-capture PortScan) to `0.7549` F1 (`0.6062` recall) when evaluated on unseen DDoS traffic, highlighting why NetSentinel pairs rule/stateful detectors with unsupervised baseline deviation rather than relying solely on supervised signatures.
-- **Fallback Behavior:** If a sequential 70/30 single-CSV split produces a single-class window, `run_benchmark.py` falls back to stratified random splitting and emits an explicit same-session leakage warning.
+- **Cross-Attack Degradation:** Random Forest drops from `0.9998` F1 (in-capture PortScan) to `0.7549` F1 (`0.6062` recall) when evaluated on unseen DDoS traffic, motivating NetSentinel's hybrid rule/stateful + unsupervised baseline architecture.
 
 ---
 
-## 2. Adversarial PCAP Replay Suite (`sample_pcaps/` + `tests/test_adversarial_pcap_replay.py`)
+## 2. Adversarial PCAP Replay Delta: `v0.5.0` vs. `v0.6.0` (`sample_pcaps/` + `tests/test_adversarial_pcap_replay.py`)
 
-Five deterministic PCAP scenarios replayed directly through `NetSentinelDaemon.process_packet()`:
+Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remaining stealth blind spots; 7 benign actor groups) replayed rootless through `NetSentinelDaemon.process_packet()` under the default `balanced` policy:
 
-| PCAP Scenario | In-Envelope Attacks Detected | Deliberate Evasion Edge Cases (Missed) | Benign Actors (FP) |
-| :--- | :--- | :--- | :---: |
-| `low_and_slow_scan.pcap` | Low-and-slow scan (`T1595.001`), distributed SYN attack (`T1498`) | Distributed low-and-slow scan (6 IPs x 3 ports over 360s) | 1 (0 FP) |
-| `tunneling_dns_icmp.pcap` | High-entropy/long DNS (`T1071.004`), oversized/high-entropy ICMP Echo (`T1095`) | Short 16-char DNS chunks (`<20` char gate), 32B ICMP chunks (`<48B` gate) | 3 (0 FP) |
-| `c2_beaconing_jittered.pcap` | Low-jitter C2 beacon (`10s ± 0.38s`, `T1071`) | High-jitter C2 beacon (`stdev ~5.5s > 1.5s` threshold) | 1 (0 FP) |
-| `l2_spoof_arp_dhcp.pcap` | ARP MAC-flip (`T1557.002`), Rogue DHCP, Spoofed DHCP MAC-flip, DHCP Starvation (`T1557`, cooldown-throttled) | None | 0 (0 FP) |
-| `flow_exfil_vs_download.pcap` | Reverse-first-packet outbound exfiltration (`T1567`, 268.7x ratio) | None | 1 bulk download (0 FP) |
+| PCAP Scenario | Detected Attacks (`v0.6.0`) | Newly Closed in `v0.6.0` | Remaining Stealth Blind Spots | Benign Actors (FP) |
+| :--- | :--- | :--- | :--- | :---: |
+| `low_and_slow_scan.pcap` | Single-source slow scan (`T1595.001`), distributed SYN flood (`T1498`), **distributed low-and-slow scan (`T1595.001`)** | Distributed low-and-slow scan (6 IPs x 3 ports / 340s) + eliminated periodic-scan C2 false double-alert | None | 2 groups incl. 10 web clients (0 FP) |
+| `tunneling_dns_icmp.pcap` | High-entropy/long DNS (`T1071.004`), oversized/high-entropy ICMP Echo (`T1095`) | — | Short 16-char DNS chunks (`<20` char gate), 32B ICMP chunks (`<48B` gate) | 3 (0 FP) |
+| `c2_beaconing_jittered.pcap` | Tight low-jitter C2 (`10s ± 0.38s`, `T1071`), **proportional-jitter C2 (`20s ± 25%`, `CV=0.20`, `T1071`)** | Cobalt Strike / Sliver style 20%–35% proportional-jitter C2 | Ultra-high `>60%` jitter C2 (`CV=0.72`, `spread=6.2x`) | 1 irregular browser (0 FP) |
+| `l2_spoof_arp_dhcp.pcap` | ARP MAC-flip (`T1557.002`), Rogue DHCP, Spoofed DHCP MAC-flip, DHCP Starvation (`T1557`) | — | None | 0 (0 FP) |
+| `flow_exfil_vs_download.pcap` | Reverse-first-packet outbound exfiltration (`T1567`, 268.7x ratio) | — | None | 1 bulk CDN download (0 FP) |
 
-- **Precision:** `1.0000` (9 TP, 0 FP)
-- **In-Envelope Recall:** `1.0000` (9/9)
-- **Overall Recall (including 4 deliberate stealth-evasion cases):** `0.6923` (9/13, 4 FN)
-- **False Positive Rate (FPR):** `0.0000` (0/6 benign hosts flagged, including inbound bulk CDN downloads and 200B ICMP Echo Replies)
+### Summary Delta (`v0.5.0` -> `v0.6.0`, Identical 14-Attack / 7-Benign-Group Suite)
+
+| Metric | `v0.5.0` Baseline | `v0.6.0` Hardened | Delta |
+| :--- | :---: | :---: | :---: |
+| **Precision** | `1.0000` (9 TP, 0 FP) | **`1.0000`** (11 TP, 0 FP) | `0.0000` |
+| **In-Envelope Recall** | `1.0000` (9 / 9) | **`1.0000`** (11 / 11) | +2 attack classes covered |
+| **Overall Recall (incl. blind spots)** | `0.6429` (9 / 14) | **`0.7857`** (11 / 14) | **+14.29 pp** |
+| **PCAP Suite Benign FPR** | `0.0000` (0 / 7) | **`0.0000`** (0 / 7) | `0.0000` |
+| **Extended C2 Irregular-Browsing Guard (203 sessions)** | — | **`0.0000`** (`0 / 203` FP) | Verified |
+| **Extended Multi-Client Server Guard (50 clients -> 80/443/22)** | — | **`0.0000`** (`0 / 50` FP) | Verified |
+
+### Rootless Demo Mode Verification (`python -m netsentinel.replay --demo`, `lab` profile)
+- **Packets Replayed:** `244` across all 5 bundled PCAPs in **`0.30s`** (zero `sudo`, `dry_run_ips=True`).
+- **Alerts Persisted (JSONL + CEF + SQLite):** `18` total (`CRITICAL=7, HIGH=11`) across 8 MITRE ATT&CK codes: `T1071(2)`, `T1071.004(1)`, `T1095(1)`, `T1498(1)`, `T1557(3)`, `T1557.002(1)`, `T1567(1)`, `T1595.001(8)`.
 
 ---
 
-## 3. ML Red-Team: Before (`v0.4.0`) vs. After (`v0.5.0`) Calibration Poisoning (`tests/test_ml_redteam.py`)
+## 3. ML Red-Team: Before (`v0.4.0`) vs. After (`v0.5.0`/`v0.6.0`) Calibration Poisoning (`tests/test_ml_redteam.py`)
 
 Measured on `LiveMLEngine` calibrated with 200 clean LAN profiles (`window_sec=10`, `contamination=0.01`), evaluating the identical stealth port-scan probe (`pkt_count=35, unique_ports=12, syn_count=30, avg_pkt_size=60B`) under `legacy` (`StandardScaler`, untrimmed) vs. `hardened` (`RobustScaler` + square-root stabilized Median/MAD trimming at `mad_threshold=4.0`, `max_reject_fraction=0.25`, Modified Z-score XAI):
 
-| Poison Ratio | Poisoned / Total | Legacy `v0.4.0` Verdict (Score) | Legacy XAI (`ports`, `syn`) | Hardened `v0.5.0` Verdict (Score) | Hardened XAI (`ports`, `syn`) | Rejected Windows | Warning |
+| Poison Ratio | Poisoned / Total | Legacy `v0.4.0` Verdict (Score) | Legacy XAI (`ports`, `syn`) | Hardened Verdict (Score) | Hardened XAI (`ports`, `syn`) | Rejected Windows | Warning |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **0% (Clean)** | `0 / 200` | **Detected** (`-0.015`) | `+12.56σ`, `+14.54σ` | **Detected** (`-0.015`) | `+6.74σ`, `+12.06σ` | `0 / 200` | No |
 | **5%** | `10 / 210` | **Evaded** (`+0.043`) | `+3.78σ`, `+4.25σ` | **Detected** (`-0.015`) | `+6.74σ`, `+12.06σ` | `10 / 210` | **Yes** |
@@ -71,49 +80,41 @@ Measured on `LiveMLEngine` calibrated with 200 clean LAN profiles (`window_sec=1
 | **30%** | `85 / 285` | **Evaded** (`+0.094`) | `+1.35σ`, `+1.48σ` | **Evaded** (`+0.040`) | `+6.74σ`, `+11.18σ` | `71 / 285` *(25% cap)* | **Yes (Cap)** |
 
 ### Clean Varied Benign LAN FPR Guard (`400` train -> `400` held-out test)
-Multi-modal benign LAN workload (65% browsing, 20% high-volume video streaming/downloads up to 220 pkts, 10% multi-tab HTTPS bursts, 5% DNS/control):
+- **Legacy (`StandardScaler`):** `0/400` trimmed (`0.0%`), `warn=False`, **FPR = `0.0225` (`9/400`)**
+- **Hardened (`RobustScaler` + MAD):** `10/400` trimmed (`2.5%`), `warn=False`, **FPR = `0.0450` (`18/400`)**
 
-| Engine Mode | Raw Samples | Rejected Windows | Retained Samples | Calibration Warning | Held-Out Benign FPR |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Legacy `v0.4.0` (`StandardScaler`) | 400 | `0` (0.0%) | 400 | No | **0.0225** (`9 / 400`) |
-| Hardened `v0.5.0` (`RobustScaler` + MAD) | 400 | `10` (2.5%) | 390 | No | **0.0450** (`18 / 400`) |
-
-### Documented Threat Model, Breakdown Point & Residual Blind Spots
-1. **Poisoning Breakdown Point (>25% Contamination):** `LiveMLEngine` enforces `max_reject_fraction = 0.25` (aligned with `RobustScaler`'s 25% IQR breakdown point) so legitimate bursty calibration sets are never over-pruned. Consequently, the engine cleanly neutralizes **5%–20%** calibration poisoning (`-0.015` score, `100%` of injected scan windows rejected), but breaks down at **30% poisoning** (`71/285` capped, leaving 14 poisoned windows in training) while emitting an explicit `"Rejection cap reached"` `calibration_warning`.
-2. **Robustness vs. Benign FPR Trade-Off:** On heavy-tailed multi-modal benign traffic, MAD trimming rejects `2.5%` of extreme benign streaming windows, shifting held-out benign FPR modestly from `2.25%` to `4.50%` (still bounded `<5%`).
-3. **Threshold-Hugging & Mimicry:** Traffic staying strictly below heuristic boundaries (`<80` SYNs/5s, `<12` auth SYNs/30s, `<15` unique ports per IP, `<20`-char DNS labels, `<48B` ICMP payloads, high-jitter C2 `>1.5s` stdev, outbound exfiltration padded with inbound chaff `<10x` ratio, or ML mimicry padding large ACKs to mask low-rate probes) evades detection.
-4. **Low-and-Slow Distributed Scans & C2 Overlap:** Splitting probes across many source IPs (`<15` ports per source IP and `<50` SYNs/15s aggregate) evades per-IP slow-scan and rapid distributed flood tracking; strictly periodic single-target scans (`0.00s` jitter) can trigger both `T1595.001` and `T1071`.
+### Honest Remaining Limitations & Residual Blind Spots
+1. **Ultra-High-Jitter & Port-Hopping C2:** Beacons with `>50%–60%` jitter (`CV > 0.35`, `spread > 3.0x`) or beacons rotating destination ports on every callback evade `C2BeaconTracker` (port keying prevents periodic port scans from falsely firing C2 alerts).
+2. **Low-Volume Covert Channels:** Short DNS tunnel labels (`<20` chars under `balanced`) and small ICMP Echo chunks (`<48B`) stay below entropy gates to preserve zero benign FPR.
+3. **Encrypted Payload Inspection & Packet-Layer Visibility:** NetSentinel inspects metadata/SNI/JA4/flow ratios rather than decrypting TLS/SSH payloads (`BruteForceTracker` observes TCP SYN connection bursts, not application-layer login failures).
+4. **High-Contamination Calibration Poisoning (>25%):** `max_reject_fraction=0.25` prevents over-pruning bursty benign networks, so 30%+ calibration poisoning causes evasion while emitting a `"Rejection cap reached"` warning.
+5. **Threshold-Hugging & Mimicry:** Staying strictly under heuristic thresholds (`<80` SYNs/5s, `<12` auth SYNs/30s, chaff-padded exfiltration `<10x` ratio, or ACK-padded ML mimicry) remains an inherent boundary of metadata-only NDR.
 
 ---
 
 ## 4. Engine Throughput & Concurrency Stress (`benchmarks/stress_test.py` + `tests/test_stress_concurrency.py`)
 
-- **Core Threat Engine Throughput:** `50,000` multi-detector events in `~0.9–1.1s` (**46k–54k events/sec**), peak traced RAM **11.10 MB**.
-- **Concurrency & Crash Resilience (Verified via `pytest`):**
-  - Simultaneous `alert_queue` and `ips_queue` saturation with disk spillover (`enqueue_ips_command`) drains all 40 spilled blocks cleanly.
-  - 6 concurrent writer threads vs. 3 concurrent drainer threads (90 IPS commands) complete with zero lost commands, zero leftover `.tmp`/`.processing` files, and clean mid-drain crash recovery.
-  - Real `SIGTERM` and `SIGINT` subprocess shutdown drains queued alerts, IPS blocks, and SQLite `db_buffer` with exit code `0` and zero corrupted JSON/SQLite state.
-  - `FlowTable` handles `15,000` rapid unique flows under `max_flows=200` with LRU retention and idle TTL resets.
+- **Core Threat Engine Throughput:** `50,000` multi-detector events in `~0.9–1.0s` (**~48k–54k events/sec**), peak traced RAM **11.10 MB**.
+- **Concurrency & Crash Resilience:** Queue saturation + disk spillover (`40/40` blocked), 6 writers vs 3 drainers (`90/90` commands, zero lost commands, mid-drain crash recovery), real `SIGTERM`/`SIGINT` subprocess drain with exit code `0`, and `15,000`-flow `FlowTable` LRU/TTL churn all verified via `pytest`.
 
 ---
 
 ## 5. Reproduction Commands
 
 ```bash
-# Full automated test suite (53 tests, rootless)
-./venv/bin/pytest -v
+# 30-second rootless demo (no sudo required)
+./venv/bin/python -m netsentinel.replay --demo
 
-# Regenerate adversarial PCAP fixtures
-./venv/bin/python sample_pcaps/generate_adversarial_pcaps.py
+# Rootless demo with live Web SOC Console (http://127.0.0.1:8000)
+./venv/bin/python -m netsentinel.run --demo --replay-speed 2.0
+
+# Full automated test suite (58 tests, rootless)
+./venv/bin/pytest -v
 
 # Core engine throughput & memory stress test
 ./venv/bin/python benchmarks/stress_test.py
 
-# Single-capture CIC-IDS2017 benchmark
-./venv/bin/python benchmarks/run_benchmark.py \
-  --csv data/Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv --max-rows 100000
-
-# Cross-capture benchmark (zero same-file leakage)
+# Cross-capture CIC-IDS2017 benchmark (zero same-file leakage)
 ./venv/bin/python benchmarks/run_benchmark.py \
   --train-csv data/Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv \
   --test-csv benchmarks/data/Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv \
