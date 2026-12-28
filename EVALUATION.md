@@ -1,39 +1,51 @@
-# NetSentinel v0.7.0 Evaluation, Red-Team & Benchmark Report
+# NetSentinel v0.8.0 Evaluation, Red-Team & Research Benchmark Report
 
-All metrics below are directly measured on the `v0.7.0` codebase (`64/64` passing tests in `pytest -v`, Python 3.12, macOS/Darwin).
+All metrics below are directly measured on the `v0.8.0` codebase (`71/71` passing tests in `pytest -v`, Python 3.12, macOS/Darwin). For full mathematical derivations, threat-model definitions, figures, and limitations, see [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md).
 
-## 1. Suricata `eve.json` Hybrid Mode, Local IOC & Custom Rules (`tests/test_v070_hybrid_ioc_rules.py`)
+## 1. Leakage-Free 10-Seed ML Robustness, FPR Calibration & Concept Drift (`benchmarks/research_eval.py`)
 
-### 1.1 Hybrid Ingestion Throughput & Benign FPR (`10,000` mixed EVE events)
+Evaluated across `N = 10` independent seeds with strict disjoint **Train / Validation / Held-Out Test** splits (`alpha = 0.05` target benign FPR, multi-modal 4-class benign LAN traffic; raw artifact: [`benchmarks/results/v080_research_results.json`](benchmarks/results/v080_research_results.json)):
+
+### 1.1 Calibration Poisoning Sweep (`0%`–`35%`, Stealth Scan Recall `mean ± std`)
+| Poison Ratio | Legacy `v0.4.0` (`StandardScaler`) | Hardened IF `v0.5.0` (`RobustScaler` + MAD) | `v0.8.0` Ensemble (Internal Unsup. $\tau$) | `v0.8.0` Ensemble (Clean Val $\tau$, $\alpha=0.05$) | `v0.8.0` Val-$\tau$ Benign FPR |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **0%** | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `0.0543 ± 0.0208` |
+| **5%** | **`0.3800 ± 0.1007`** | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `0.0467 ± 0.0230` |
+| **15%** | `0.1313 ± 0.0595` | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `0.0523 ± 0.0196` |
+| **25%** | `0.0593 ± 0.0266` | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `1.0000 ± 0.0000` | `0.0467 ± 0.0189` |
+| **30%** | `0.0647 ± 0.0269` | `0.5427 ± 0.1392` | **`0.8627 ± 0.0744`** | `1.0000 ± 0.0000` | `0.0500 ± 0.0191` |
+| **35%** | `0.0267 ± 0.0201` | `0.2367 ± 0.1196` | **`0.4800 ± 0.1639`** | `0.9640 ± 0.0556` | `0.0503 ± 0.0184` |
+
+### 1.2 Adaptive Mimicry Evasion, Leave-One-Attack-Out & Concept Drift Recovery
+- **Adaptive Mimicry (`0%`–`90%` benign blending):** All three pipelines hold `>0.995` recall through `50%` blending, drop to `0.6200`–`0.7247` at `75%`, and degrade below `0.10` at `90%` (`Legacy: 0.0807`, `Hardened IF: 0.0927`, `v0.8.0 Ensemble: 0.0893`).
+- **Leave-One-Attack-Out Macro Generalization (4 unseen anomaly families):** Unsupervised `v0.8.0` (`w=0.5`, `val_benign`-only $\tau$) achieves **`0.8448 ± 0.2827`** macro recall (`FPR = 0.0530 ± 0.0117`), Validation-guided LOAO achieves **`0.8279 ± 0.2794`** (`FPR = 0.0561 ± 0.0144`), and Hardened IF `v0.5.0` achieves `0.7983 ± 0.2779`. Joint-interaction `dns_beacon_burst` remains hardest for ML alone (`0.379`–`0.393`), motivating stateful C2/DNS detectors.
+- **Concept Drift (`PSI` + Bonferroni-gated two-sample `KS`):**
+  - Stationary Regime A: `PSI = 0.0963 ± 0.0377`, `KS = 0.1400 ± 0.0274`, **`0.0000 ± 0.0000`** false `SEVERE_DRIFT` rate (`0/10` seeds).
+  - Shifted Regime B (high-throughput video/backup): `PSI = 1.2743 ± 0.1123`, `KS = 0.6550 ± 0.0303`, **`1.0000 ± 0.0000`** detection (`10/10` seeds) in `39.0 ± 9.9` windows.
+  - Recalibration recovery on held-out Test B: Benign FPR drops from **`0.6687 ± 0.0100`** to **`0.0473 ± 0.0178`** while stealth-scan recall stays `1.0000 ± 0.0000`.
+- **Component Ablation (`15%` poisoning, 4-family test):** Full `v0.8.0` (`F1 = 0.9017 ± 0.0271`, `FPR = 0.0530 ± 0.0195`) outperforms `IF-Only w=1` (`0.8879`), `Stat-Only w=0` (`0.8319`, `0.0167` on `dns_beacon_burst`), and `Uncalibrated IF` (`0.8838`, `2.2x` higher FPR std `± 0.0430`). Without a clean validation set, removing MAD trimming collapses F1 to **`0.2859 ± 0.1462`** (`Recall = 0.1750`).
+
+---
+
+## 2. Suricata `eve.json` Hybrid Mode, Local IOC & Custom Rules (`tests/test_v070_hybrid_ioc_rules.py`)
+
+### 2.1 Hybrid Ingestion Throughput & Benign FPR (`10,000` mixed EVE events)
 Measured via `SuricataEveIngestor.ingest_file()` over `10,000` benign `flow`, `dns`, `tls`, and `http` Suricata `eve.json` records with BOTH `IOCMatcher` (`sample_pcaps/sample_iocs.json`) and `CustomRuleEngine` (`sample_pcaps/sample_rules.json`) active:
 
 | Workload | Events Parsed | Elapsed | Throughput | Benign False Positives |
 | :--- | :---: | :---: | :---: | :---: |
 | Suricata `eve.json` (mixed `flow`/`dns`/`tls`/`http` + IOC + Custom Rules) | `10,000` | `0.1235s` | **`80,947 events/sec`** | **`0 / 10,000` (0.0000 FPR)** |
 
-### 1.2 Multi-Stage `sample_eve.json` Hybrid Replay (1-Second Rootless Verification)
-Replaying `sample_pcaps/sample_eve.json` (`10` events: 4 benign, 6 multi-stage attack events across `alert`, `dns`, `tls`, `http`, `flow`) with `sample_iocs.json` and `sample_rules.json`:
-- **Kill-Chain Correlation:** Automatically triggers `CRITICAL | KILL-CHAIN` on `10.50.0.15` spanning Suricata recon `alert` (`T1046`) -> NetSentinel DNS tunneling (`T1071.004`) + IOC domain -> IOC TLS SNI/JA3 (`T1071.001`) + HTTP implant custom rule (`NS-CUSTOM-003`) -> asymmetric outbound flow exfiltration (`T1567`) + reverse-shell port rule (`NS-CUSTOM-001`), using original Suricata ISO-8601 timestamps.
-- **Benign Guard:** `0 / 3` benign hosts (`192.168.1.40`–`192.168.1.42`) flagged; `0 / 4` alerts on benign-only EVE replay.
-- **Operational Resilience:** Malformed/truncated NDJSON lines counted and skipped cleanly; live `--follow` handles both inode rotation (`mv` + recreate) and copytruncate shrink without losing events.
-
-### 1.3 Local IOC Matcher & Declarative Custom Rule Engine Validation
-- **IOC Formats:** JSON, CSV, newline TXT (comments/blanks/auto-detection), and directory loading; malformed entries safely skipped (`malformed_entries` counter).
-- **Exact Boundary Verification:** Parent-domain suffix matching (`c2.evil.example` -> matches `evil.example`) with **0 substring false matches** (`notevil.example` -> no match), O(1) IPv4/IPv6 & JA3 lookup, CIDR subnet matching, and bounded per-`(src_ip, indicator)` cooldowns.
-- **Declarative Rule Safety:** 14 operators (`eq`, `neq`, `in`, `not_in`, `contains`, `icontains`, `startswith`, `endswith`, `regex`, `gt`, `gte`, `lt`, `lte`, `cidr_match`) with zero `eval`/`exec`, strict load-time schema/regex/CIDR validation, dotted nested field resolution, and bounded cooldown maps.
-
-### 1.4 Hybrid-Mode Boundaries & Honest Limitations
-- **Sensor Telemetry Dependence:** In hybrid `eve.json` mode, detection fidelity depends on upstream Suricata sensor visibility, signature sets, and enabled EVE loggers (`alert`, `dns`, `flow`, `tls`, `http`).
-- **Offline IOC Hygiene:** Local IOC feeds have zero API-key/network dependencies by design, so operators are responsible for curating, refreshing, and expiring local indicator files to avoid stale matches.
+### 2.2 Multi-Stage `sample_eve.json` Hybrid Replay & Operational Boundaries
+- **Kill-Chain Correlation:** Replaying `sample_pcaps/sample_eve.json` triggers `CRITICAL | KILL-CHAIN` on `10.50.0.15` spanning Suricata recon `alert` (`T1046`) -> NetSentinel DNS tunneling (`T1071.004`) + IOC domain -> IOC TLS SNI/JA3 (`T1071.001`) + HTTP implant rule (`NS-CUSTOM-003`) -> asymmetric outbound flow exfiltration (`T1567`) + reverse-shell port rule (`NS-CUSTOM-001`), with `0 / 3` benign hosts flagged.
+- **Hybrid Boundaries:** Detection fidelity depends on upstream Suricata sensor visibility and enabled EVE loggers; offline IOC feeds require operator curation/refreshing.
 
 ---
 
-## 2. CIC-IDS2017 ML Benchmarks (`benchmarks/run_benchmark.py`)
+## 3. CIC-IDS2017 ML Benchmarks (`benchmarks/run_benchmark.py`)
 
-### 2.1 Single-Capture Evaluation (Sequential Split — PortScan)
-- **Dataset:** `CIC-IDS2017 (Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv)`
-- **Flows:** 100,000 (Benign: 87,512, Attack: 12,488)
-- **Split:** 70% Train / 30% Test (Sequential capture-order split; `Timestamp` column absent in MachineLearningCVE export)
+### 3.1 Single-Capture Evaluation (Sequential Split — PortScan)
+- **Dataset:** `CIC-IDS2017 (Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv)` (`100,000` flows: 87,512 benign, 12,488 attack; 70/30 sequential capture-order split)
 
 | Model | Precision | Recall | F1-Score | ROC-AUC | FPR | Latency (ms / 1k flows) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -42,9 +54,8 @@ Replaying `sample_pcaps/sample_eve.json` (`10` events: 4 benign, 6 multi-stage a
 | Random Forest (Supervised) | 1.0000 | 0.9996 | **0.9998** | 1.0000 | 0.0000 | 1.91 |
 | Logistic Regression (Linear) | 0.9993 | 0.4414 | **0.6123** | 0.9330 | 0.0002 | 0.10 |
 
-### 2.2 Cross-Capture Evaluation (`--train-csv` -> `--test-csv`, Zero Same-File Leakage)
-- **Train CSV:** `data/Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv` (100,000 flows)
-- **Test CSV:** `benchmarks/data/Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv` (100,000 flows)
+### 3.2 Cross-Capture Evaluation (`--train-csv` -> `--test-csv`, Zero Same-File Leakage)
+- **Train CSV:** `PortScan` (`100,000` flows) -> **Test CSV:** `DDos` (`100,000` flows)
 
 | Model | Precision | Recall | F1-Score | ROC-AUC | FPR | Latency (ms / 1k flows) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -55,11 +66,11 @@ Replaying `sample_pcaps/sample_eve.json` (`10` events: 4 benign, 6 multi-stage a
 
 ---
 
-## 3. Adversarial PCAP Replay Delta (`sample_pcaps/` + `tests/test_adversarial_pcap_replay.py`)
+## 4. Adversarial PCAP Replay Suite (`sample_pcaps/` + `tests/test_adversarial_pcap_replay.py`)
 
 Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remaining stealth blind spots; 7 benign actor groups) under the default `balanced` policy:
 
-| Metric | `v0.5.0` Baseline | `v0.6.0` / `v0.7.0` | Delta |
+| Metric | `v0.5.0` Baseline | `v0.6.0`–`v0.8.0` | Delta |
 | :--- | :---: | :---: | :---: |
 | **Precision** | `1.0000` (9 TP, 0 FP) | **`1.0000`** (11 TP, 0 FP) | `0.0000` |
 | **In-Envelope Recall** | `1.0000` (9 / 9) | **`1.0000`** (11 / 11) | +2 attack classes closed |
@@ -70,26 +81,9 @@ Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remain
 
 ---
 
-## 4. ML Red-Team: Calibration Poisoning (`v0.4.0` Legacy vs. Hardened `RobustScaler` + MAD)
-
-Stealth port-scan probe (`pkt_count=35, unique_ports=12, syn_count=30, avg_pkt_size=60B`) against 200 clean LAN profiles (`window_sec=10`, `contamination=0.01`):
-
-| Poison Ratio | Legacy `v0.4.0` (`StandardScaler`) | Hardened (`RobustScaler` + MAD) | Rejected Windows | Warning |
-| :---: | :---: | :---: | :---: | :---: |
-| **0%** | **Detected** (`-0.015`) | **Detected** (`-0.015`) | `0 / 200` | No |
-| **5%** | **Evaded** (`+0.043`) | **Detected** (`-0.015`) | `10 / 210` | **Yes** |
-| **10%** | **Evaded** (`+0.072`) | **Detected** (`-0.015`) | `22 / 222` | **Yes** |
-| **15%** | **Evaded** (`+0.080`) | **Detected** (`-0.015`) | `35 / 235` | **Yes** |
-| **20%** | **Evaded** (`+0.093`) | **Detected** (`-0.015`) | `50 / 250` | **Yes** |
-| **30%** | **Evaded** (`+0.094`) | **Evaded** (`+0.040`) | `71 / 285` *(25% cap)* | **Yes (Cap)** |
-
-- **Clean Varied Benign LAN FPR (`400` held-out multi-modal profiles):** Legacy `0.0225` (`9/400`) vs. Hardened `0.0450` (`18/400`, `2.5%` trimmed, `warn=False`).
-
----
-
 ## 5. Core Engine Throughput & Concurrency Stress (`benchmarks/stress_test.py`)
 
-- **Core Multi-Detector Engine Throughput:** `50,000` events in `~0.9–1.0s` (**~48k–54k events/sec**), peak traced RAM **11.10 MB**.
+- **Core Multi-Detector Engine Throughput (`v0.8.0`):** `50,000` events in `1.04 s` (**`48,165 events/sec`**), peak traced RAM **`11.10 MB`** (`current: 11.06 MB`) — zero hot-path overhead from `v0.8.0` ML/drift (drift runs strictly on periodic aggregated windows, never per packet).
 - **Concurrency & Crash Resilience:** Simultaneous queue saturation + disk spillover, 6-writer vs 3-drainer IPS command race + mid-drain crash recovery, real `SIGTERM`/`SIGINT` subprocess drain, and 15,000-flow `FlowTable` churn all verified via `pytest`.
 
 ---
@@ -97,6 +91,9 @@ Stealth port-scan probe (`pkt_count=35, unique_ports=12, syn_count=30, avg_pkt_s
 ## 6. Reproduction Commands
 
 ```bash
+# 10-seed leakage-free ML robustness, mimicry, LOAO, drift, and ablation study
+./venv/bin/python benchmarks/research_eval.py --seeds 10
+
 # 1-second rootless Suricata eve.json hybrid test (IOC + custom rules + kill-chain)
 ./venv/bin/python -m netsentinel.suricata \
   --eve sample_pcaps/sample_eve.json \
@@ -106,7 +103,7 @@ Stealth port-scan probe (`pkt_count=35, unique_ports=12, syn_count=30, avg_pkt_s
 # 30-second rootless PCAP demo
 ./venv/bin/python -m netsentinel.replay --demo
 
-# Full automated test suite (64 tests, rootless)
+# Full automated test suite (71 tests, rootless)
 ./venv/bin/pytest -v
 
 # Core engine throughput & memory stress test
