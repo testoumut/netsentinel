@@ -11,8 +11,8 @@ from netsentinel.log_utils import DEFAULT_MAX_TAIL_READ_BYTES, tail_jsonl
 app = FastAPI(title="NetSentinel", version=__version__)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
-ALERTS_PATH = "logs/alerts.jsonl"
-EVIDENCE_DIR = os.path.abspath("logs/evidence")
+ALERTS_PATH = os.environ.get("NETSENTINEL_ALERTS_PATH", "logs/alerts.jsonl")
+EVIDENCE_DIR = os.path.abspath(os.environ.get("NETSENTINEL_EVIDENCE_DIR", "logs/evidence"))
 API_TOKEN = os.environ.get("NETSENTINEL_API_KEY") or secrets.token_urlsafe(24)
 
 
