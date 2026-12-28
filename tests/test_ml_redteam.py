@@ -113,11 +113,12 @@ def test_ml_calibration_poisoning_ab_legacy_vs_hardened():
                 "stats": stats_leg,
             }
 
-            # Hardened v0.5.0 mode: RobustScaler + MAD trimming + Modified Z-score XAI
+            # Hardened v0.5.0 mode: RobustScaler + MAD trimming + Modified Z-score XAI (IF-only)
             hardened = LiveMLEngine(
                 model_path=os.path.join(tmp, f"hardened_{int(ratio * 100)}.joblib"),
                 window_sec=10,
                 robust_calibration=True,
+                mode="robust_mad",
             )
             stats_hard = hardened.train_from_samples(mixed, window_sec=10)
             h_anom, h_score, h_xai = hardened.score_host(**probe_args)
