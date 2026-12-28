@@ -1,6 +1,7 @@
 from netsentinel import __version__
 import argparse
 import json
+import os
 import platform
 import queue
 import signal
@@ -28,8 +29,12 @@ from netsentinel.modern_threats import (
 from netsentinel.ips import ActiveDefenseIPS, drain_ips_commands, enqueue_ips_command
 from netsentinel.forensics import PacketFlightRecorder
 from netsentinel.siem import SIEMExporter
-from netsentinel.correlation import AgentKillChainTracker, DistributedAttackTracker
-from netsentinel.config import load_config
+from netsentinel.correlation import (
+    AgentKillChainTracker,
+    DistributedAttackTracker,
+    DistributedSlowScanTracker,
+)
+from netsentinel.config import POLICY_PROFILES, PolicyConfig, load_policy
 from netsentinel.flows import FlowTable
 from netsentinel.log_utils import (
     DEFAULT_BACKUP_COUNT,
@@ -221,21 +226,23 @@ class NetSentinelDaemon:
     def __init__(
         self,
         interface: str = "en0",
-        window_sec: int = DEFAULT_WINDOW_SEC,
-        slow_window_sec: int = 900,
+        window_sec: int | None = None,
+        slow_window_sec: int | None = None,
         log_path: str = "logs/alerts.jsonl",
         cef_path: str = "logs/alerts.cef",
         db_path: str = "logs/state.db",
-        port_threshold: int = 15,
+        port_threshold: int | None = None,
         auto_block: bool = False,
         syslog_host: str | None = None,
         syslog_port: int = 514,
         *,
+        policy: PolicyConfig | None = None,
+        profile: str | None = None,
         ips_state_path: str = "logs/blocked_ips.json",
         ips_cmd_path: str = "logs/ips_commands.jsonl",
         evidence_dir: str = "logs/evidence",
         model_path: str = DEFAULT_MODEL_PATH,
-        config_path: str = "config.json",
+        config_path: str | None = "config.json",
         dry_run_ips: bool = False,
         enable_notifications: bool = True,
         enable_console: bool = True,
@@ -244,25 +251,38 @@ class NetSentinelDaemon:
         ips_queue_maxsize: int = 200,
         log_max_bytes: int = DEFAULT_MAX_LOG_BYTES,
         log_backup_count: int = DEFAULT_BACKUP_COUNT,
-        flow_max_flows: int = 5000,
-        flow_exfil_bytes_threshold: int = 10_000_000,
-        flow_exfil_ratio_threshold: float = 10.0,
-        flow_idle_timeout_sec: float = 300.0,
+        flow_max_flows: int | None = None,
+        flow_exfil_bytes_threshold: int | None = None,
+        flow_exfil_ratio_threshold: float | None = None,
+        flow_idle_timeout_sec: float | None = None,
         stop_event: threading.Event | None = None,
         start_workers: bool = True,
     ):
-        if window_sec <= 0:
+        if policy is not None:
+            resolved_policy = policy.validate()
+        else:
+            effective_cfg_path = config_path if (config_path and os.path.exists(config_path)) else None
+            if config_path and config_path != "config.json" and not os.path.exists(config_path):
+                raise FileNotFoundError(f"Config file not found: {config_path}")
+            resolved_policy = load_policy(profile=profile, config_path=effective_cfg_path)
+
+        self.policy = resolved_policy
+        self.window_sec = int(window_sec if window_sec is not None else resolved_policy.ml_window_sec)
+        self.slow_window_sec = int(slow_window_sec if slow_window_sec is not None else resolved_policy.slow_scan_window_sec)
+        self.port_threshold = int(port_threshold if port_threshold is not None else resolved_policy.port_scan_threshold)
+        self.slow_port_threshold = int(
+            port_threshold if port_threshold is not None else resolved_policy.slow_scan_port_threshold
+        )
+
+        if self.window_sec <= 0:
             raise ValueError("window_sec must be > 0")
-        if slow_window_sec <= 0:
+        if self.slow_window_sec <= 0:
             raise ValueError("slow_window_sec must be > 0")
 
         self.interface = interface
-        self.window_sec = window_sec
-        self.slow_window_sec = slow_window_sec
         self.log_path = log_path
         self.cef_path = cef_path
         self.db_path = db_path
-        self.port_threshold = port_threshold
         self.auto_block = auto_block
         self.ips_cmd_path = ips_cmd_path
         self.enable_notifications = enable_notifications
@@ -272,30 +292,48 @@ class NetSentinelDaemon:
         self.log_backup_count = log_backup_count
         self.stop_event = stop_event if stop_event is not None else threading.Event()
 
-        self.cfg = load_config(config_path)
-        self.ml_engine = LiveMLEngine(model_path=model_path, window_sec=window_sec)
+        self.cfg = resolved_policy.to_dict()
+        self.ml_engine = LiveMLEngine(
+            model_path=model_path,
+            window_sec=self.window_sec,
+            contamination=resolved_policy.ml_contamination,
+            mad_threshold=resolved_policy.ml_mad_threshold,
+            max_reject_fraction=resolved_policy.ml_max_reject_fraction,
+            min_retained_samples=resolved_policy.ml_min_retained_samples,
+        )
         self.state = StateStore(db_path=db_path)
-        self.c2_tracker = C2BeaconTracker(min_hits=6, max_jitter_sec=1.5)
+        self.c2_tracker = C2BeaconTracker(
+            min_hits=resolved_policy.c2_min_hits,
+            max_jitter_sec=resolved_policy.c2_max_jitter_sec,
+            min_interval_sec=resolved_policy.c2_min_interval_sec,
+            jittered_min_intervals=resolved_policy.c2_jittered_min_intervals,
+            jittered_max_cv=resolved_policy.c2_jittered_max_cv,
+            jittered_min_median_sec=resolved_policy.c2_jittered_min_median_sec,
+            jittered_max_spread_ratio=resolved_policy.c2_jittered_max_spread_ratio,
+        )
         self.flood_tracker = FloodTracker(
-            window_sec=5.0,
-            syn_threshold=int(self.cfg.get("syn_flood_threshold", 80)),
-            udp_threshold=120,
+            window_sec=resolved_policy.flood_window_sec,
+            syn_threshold=resolved_policy.syn_flood_threshold,
+            udp_threshold=resolved_policy.udp_flood_threshold,
         )
         self.brute_tracker = BruteForceTracker(
-            window_sec=30.0,
-            threshold=int(self.cfg.get("brute_force_threshold", 12)),
+            window_sec=resolved_policy.brute_force_window_sec,
+            threshold=resolved_policy.brute_force_threshold,
         )
-        self.lateral_tracker = LateralMovementTracker(window_sec=60.0, host_threshold=4)
+        self.lateral_tracker = LateralMovementTracker(
+            window_sec=resolved_policy.lateral_window_sec,
+            host_threshold=resolved_policy.lateral_host_threshold,
+        )
         self.dhcp_monitor = DHCPMonitor(
-            starvation_window=10.0,
-            starvation_threshold=15,
-            trusted_servers=set(self.cfg.get("trusted_dhcp_servers", [])),
-            cooldown_sec=20.0,
+            starvation_window=resolved_policy.dhcp_starvation_window_sec,
+            starvation_threshold=resolved_policy.dhcp_starvation_threshold,
+            trusted_servers=set(resolved_policy.trusted_dhcp_servers),
+            cooldown_sec=resolved_policy.dhcp_starvation_cooldown_sec,
         )
         self.ips = ActiveDefenseIPS(
             enabled=auto_block,
-            block_ttl_sec=int(self.cfg.get("ips_block_ttl_sec", 900)),
-            max_blocks_per_hour=int(self.cfg.get("ips_max_blocks_per_hour", 10)),
+            block_ttl_sec=resolved_policy.ips_block_ttl_sec,
+            max_blocks_per_hour=resolved_policy.ips_max_blocks_per_hour,
             state_path=ips_state_path,
             dry_run=dry_run_ips,
         )
@@ -307,13 +345,39 @@ class NetSentinelDaemon:
             max_bytes=log_max_bytes,
             backup_count=log_backup_count,
         )
-        self.killchain_tracker = AgentKillChainTracker(window_sec=120.0, min_stages=3)
-        self.dist_tracker = DistributedAttackTracker(window_sec=15.0, min_sources=5, min_total_pkts=50)
+        self.killchain_tracker = AgentKillChainTracker(
+            window_sec=resolved_policy.killchain_window_sec,
+            min_stages=resolved_policy.killchain_min_stages,
+        )
+        self.dist_tracker = DistributedAttackTracker(
+            window_sec=resolved_policy.dist_flood_window_sec,
+            min_sources=resolved_policy.dist_flood_min_sources,
+            min_total_pkts=resolved_policy.dist_flood_min_pkts,
+        )
+        self.dist_slow_tracker = DistributedSlowScanTracker(
+            window_sec=resolved_policy.dist_slow_scan_window_sec,
+            min_sources=resolved_policy.dist_slow_scan_min_sources,
+            min_unique_ports=resolved_policy.dist_slow_scan_min_ports,
+            max_pkt_size=resolved_policy.dist_slow_scan_max_pkt_size,
+            cooldown_sec=resolved_policy.dist_slow_scan_cooldown_sec,
+        )
         self.flow_table = FlowTable(
-            max_flows=flow_max_flows,
-            exfil_bytes_threshold=flow_exfil_bytes_threshold,
-            exfil_ratio_threshold=flow_exfil_ratio_threshold,
-            idle_timeout_sec=flow_idle_timeout_sec,
+            max_flows=flow_max_flows if flow_max_flows is not None else resolved_policy.flow_max_flows,
+            exfil_bytes_threshold=(
+                flow_exfil_bytes_threshold
+                if flow_exfil_bytes_threshold is not None
+                else resolved_policy.exfil_bytes_threshold
+            ),
+            exfil_ratio_threshold=(
+                flow_exfil_ratio_threshold
+                if flow_exfil_ratio_threshold is not None
+                else resolved_policy.exfil_ratio_threshold
+            ),
+            idle_timeout_sec=(
+                flow_idle_timeout_sec
+                if flow_idle_timeout_sec is not None
+                else resolved_policy.flow_idle_timeout_sec
+            ),
         )
 
         self.arp_table: dict[str, str] = {}
@@ -424,6 +488,7 @@ class NetSentinelDaemon:
         cooldown_sec: int = 30,
         os_override: str | None = None,
         now_ts: float | None = None,
+        allow_auto_block: bool = True,
     ) -> bool:
         now_ts = time.time() if now_ts is None else now_ts
         if now_ts < self.alert_cooldown.get(cooldown_key, 0):
@@ -438,7 +503,7 @@ class NetSentinelDaemon:
         self.alert_cooldown[cooldown_key] = now_ts + cooldown_sec
 
         action = "ALERT ONLY"
-        if self.auto_block and severity in ("HIGH", "CRITICAL") and mitre not in SPOOFABLE_MITRE:
+        if allow_auto_block and self.auto_block and severity in ("HIGH", "CRITICAL") and mitre not in SPOOFABLE_MITRE:
             with self.ips_pending_lock:
                 already_queued = src_ip in self.ips_pending
                 if not already_queued:
@@ -533,7 +598,7 @@ class NetSentinelDaemon:
 
         for src_ip, unique_ports in self.state.get_slow_scanners(
             window_sec=self.slow_window_sec,
-            port_threshold=self.port_threshold,
+            port_threshold=self.slow_port_threshold,
             now=now_ts,
         ):
             self.emit_alert(
@@ -625,7 +690,11 @@ class NetSentinelDaemon:
                 if pkt.haslayer(Ether):
                     _cap_map(self.ip_macs)
                     self.ip_macs[src_ip] = pkt[Ether].src
-                is_icmp_tun, reason = detect_icmp_tunneling(bytes(pkt[Raw].load))
+                is_icmp_tun, reason = detect_icmp_tunneling(
+                    bytes(pkt[Raw].load),
+                    size_threshold=self.policy.icmp_size_threshold,
+                    entropy_threshold=self.policy.icmp_entropy_threshold,
+                )
                 if is_icmp_tun:
                     self.emit_alert(
                         src_ip,
@@ -647,7 +716,11 @@ class NetSentinelDaemon:
                 self.ip_macs[src_ip] = pkt[Ether].src
             try:
                 qname = pkt[DNSQR].qname.decode("utf-8", errors="ignore")
-                is_tunnel, reason = detect_dns_tunneling(qname)
+                is_tunnel, reason = detect_dns_tunneling(
+                    qname,
+                    entropy_threshold=self.policy.dns_entropy_threshold,
+                    length_threshold=self.policy.dns_length_threshold,
+                )
                 if is_tunnel:
                     self.emit_alert(
                         src_ip,
@@ -732,6 +805,21 @@ class NetSentinelDaemon:
                         now_ts=now_ts,
                     )
 
+                is_dist_slow, ds_reason = self.dist_slow_tracker.record_and_check(
+                    src_ip, dst_ip, dport, len(pkt), now_ts
+                )
+                if is_dist_slow:
+                    self.emit_alert(
+                        src_ip,
+                        "HIGH",
+                        "T1595.001",
+                        ds_reason,
+                        cooldown_key=f"dist_slow:{dst_ip}",
+                        cooldown_sec=int(self.policy.dist_slow_scan_cooldown_sec),
+                        now_ts=now_ts,
+                        allow_auto_block=False,
+                    )
+
                 is_sflood, sf_reason = self.flood_tracker.record_and_check(src_ip, "SYN", dport, now_ts)
                 if is_sflood:
                     self.emit_alert(
@@ -768,14 +856,14 @@ class NetSentinelDaemon:
                         now_ts=now_ts,
                     )
 
-                is_beacon, b_reason = self.c2_tracker.record_and_check(src_ip, dst_ip, now_ts)
+                is_beacon, b_reason = self.c2_tracker.record_and_check(src_ip, dst_ip, now_ts, dport=dport)
                 if is_beacon:
                     self.emit_alert(
                         src_ip,
                         "HIGH",
                         "T1071",
                         b_reason,
-                        cooldown_key=f"c2:{src_ip}:{dst_ip}",
+                        cooldown_key=f"c2:{src_ip}:{dst_ip}:{dport}",
                         cooldown_sec=60,
                         now_ts=now_ts,
                     )
@@ -785,7 +873,7 @@ class NetSentinelDaemon:
             elif flags == 0x29:
                 self.win_xmas[src_ip] += 1
 
-            if len(self.win_ports[src_ip]) >= self.port_threshold and self.win_syn[src_ip] >= 5:
+            if len(self.win_ports[src_ip]) >= self.port_threshold and self.win_syn[src_ip] >= self.policy.port_scan_min_syn:
                 self.emit_alert(
                     src_ip,
                     "HIGH",
@@ -795,7 +883,7 @@ class NetSentinelDaemon:
                     cooldown_sec=20,
                     now_ts=now_ts,
                 )
-            elif self.win_fin[src_ip] >= 5:
+            elif self.win_fin[src_ip] >= self.policy.stealth_scan_threshold:
                 self.emit_alert(
                     src_ip,
                     "HIGH",
@@ -805,7 +893,7 @@ class NetSentinelDaemon:
                     cooldown_sec=20,
                     now_ts=now_ts,
                 )
-            elif self.win_xmas[src_ip] >= 5:
+            elif self.win_xmas[src_ip] >= self.policy.stealth_scan_threshold:
                 self.emit_alert(
                     src_ip,
                     "HIGH",
@@ -844,15 +932,18 @@ class NetSentinelDaemon:
 
 def run_daemon(
     interface: str,
-    window_sec: int,
-    slow_window_sec: int,
+    window_sec: int | None,
+    slow_window_sec: int | None,
     log_path: str,
     cef_path: str,
     db_path: str,
-    port_threshold: int,
+    port_threshold: int | None,
     auto_block: bool,
     syslog_host: str | None = None,
     syslog_port: int = 514,
+    *,
+    profile: str | None = None,
+    config_path: str | None = None,
 ) -> None:
     STOP_EVENT.clear()
     if threading.current_thread() is threading.main_thread():
@@ -870,12 +961,17 @@ def run_daemon(
         auto_block=auto_block,
         syslog_host=syslog_host,
         syslog_port=syslog_port,
+        profile=profile,
+        config_path=config_path if config_path is not None else "config.json",
         stop_event=STOP_EVENT,
         start_workers=True,
     )
 
     mode_str = "[bold red]IPS ACTIVE (Auto-Block ON)[/bold red]" if auto_block else "[bold green]IDS (Monitor Only)[/bold green]"
-    console.print(f"[bold green][*] NetSentinel v{__version__} started[/bold green] | Interface: {interface} | Mode: {mode_str} | Forensics + SIEM CEF Active")
+    console.print(
+        f"[bold green][*] NetSentinel v{__version__} started[/bold green] | "
+        f"Interface: {interface} | Profile: {daemon.policy.profile} | Mode: {mode_str} | Forensics + SIEM CEF Active"
+    )
     console.print(f"[*] Whitelisted IPs: {', '.join(sorted(daemon.ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} | CEF: {cef_path} (Press Ctrl+C to stop)")
 
@@ -895,25 +991,72 @@ def run_daemon(
 def main():
     parser = argparse.ArgumentParser(description=f"NetSentinel v{__version__} Real-Time Streaming IDS/IPS + Forensics + SIEM CEF")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
-    parser.add_argument("--window", type=int, default=DEFAULT_WINDOW_SEC, help="ML/SQLite tick & calibration slice interval in seconds")
-    parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds")
+    parser.add_argument("--profile", choices=sorted(POLICY_PROFILES.keys()), default=None, help="Policy profile (balanced, strict, lab)")
+    parser.add_argument("--config", default=None, help="Path to JSON/YAML policy override config file")
+    parser.add_argument("--window", type=int, default=None, help="ML/SQLite tick & calibration slice interval in seconds")
+    parser.add_argument("--slow-window", type=int, default=None, help="Slow-scan memory window in seconds")
     parser.add_argument("--log", default="logs/alerts.jsonl", help="JSONL alert log path")
     parser.add_argument("--cef-log", default="logs/alerts.cef", help="SIEM CEF log path")
     parser.add_argument("--syslog-host", default=None, help="Optional remote SIEM Syslog server IP/host")
     parser.add_argument("--syslog-port", type=int, default=514, help="Remote Syslog UDP port (default: 514)")
     parser.add_argument("--db", default="logs/state.db", help="SQLite state database path")
-    parser.add_argument("--threshold", type=int, default=15, help="Unique port scan threshold")
+    parser.add_argument("--threshold", type=int, default=None, help="Unique port scan threshold override")
     parser.add_argument("--auto-block", action="store_true", help="Enable Active Defense (IPS) to block HIGH/CRITICAL attackers")
     parser.add_argument("--unblock-all", action="store_true", help="Flush all NetSentinel firewall blocks and exit")
     parser.add_argument("--calibrate", type=int, metavar="SECONDS", help="Capture live normal traffic for N seconds and calibrate ML model")
+    parser.add_argument("--replay", type=str, metavar="PCAP", help="Rootless offline replay of a .pcap file (forces IPS dry-run)")
+    parser.add_argument("--demo", action="store_true", help="Rootless demo mode: generate and replay bundled adversarial scenarios")
+    parser.add_argument("--replay-speed", default="instant", help="Replay pacing: 'instant'/0 or positive speed multiplier (e.g. 1.0, 2.0)")
     args = parser.parse_args()
 
     if args.unblock_all:
         console.print(f"[bold cyan][*] {ActiveDefenseIPS.flush_all_blocks()}[/bold cyan]")
         return
 
+    if args.demo or args.replay:
+        from netsentinel.replay import replay_pcaps, run_demo_replay
+
+        overrides = {}
+        if args.window is not None:
+            overrides["ml_window_sec"] = args.window
+        if args.slow_window is not None:
+            overrides["slow_scan_window_sec"] = args.slow_window
+        if args.threshold is not None:
+            overrides["port_scan_threshold"] = args.threshold
+            overrides["slow_scan_port_threshold"] = args.threshold
+
+        if args.demo:
+            effective_profile = args.profile or ("lab" if not args.config else None)
+            policy = load_policy(profile=effective_profile, config_path=args.config, overrides=overrides)
+            run_demo_replay(
+                policy=policy,
+                replay_speed=args.replay_speed,
+                log_path=args.log,
+                cef_path=args.cef_log,
+                db_path=args.db,
+                auto_block=args.auto_block,
+                dry_run_ips=True,
+                enable_console=True,
+            )
+            return
+
+        policy = load_policy(profile=args.profile, config_path=args.config, overrides=overrides)
+        replay_pcaps(
+            [args.replay],
+            policy=policy,
+            replay_speed=args.replay_speed,
+            log_path=args.log,
+            cef_path=args.cef_log,
+            db_path=args.db,
+            auto_block=args.auto_block,
+            dry_run_ips=True,
+            enable_console=True,
+        )
+        return
+
     if args.calibrate is not None:
-        run_calibration(args.interface, args.calibrate, slice_sec=args.window)
+        cal_window = args.window if args.window is not None else DEFAULT_WINDOW_SEC
+        run_calibration(args.interface, args.calibrate, slice_sec=cal_window)
         return
 
     run_daemon(
@@ -927,6 +1070,8 @@ def main():
         args.auto_block,
         args.syslog_host,
         args.syslog_port,
+        profile=args.profile,
+        config_path=args.config,
     )
 
 

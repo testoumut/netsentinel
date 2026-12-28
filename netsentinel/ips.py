@@ -355,6 +355,8 @@ def drain_ips_commands(ips: ActiveDefenseIPS, cmd_path: str = "logs/ips_commands
     """Atomically claim and execute queued IPS commands with crash recovery (idempotent ops)."""
     results: list[tuple[str, str]] = []
     proc_path = f"{cmd_path}.processing"
+    if not os.path.exists(proc_path) and not os.path.exists(cmd_path):
+        return results
     drain_lock = _get_lock(_DRAIN_LOCKS, cmd_path)
 
     with drain_lock:

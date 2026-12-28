@@ -57,12 +57,15 @@ class LiveMLEngine:
         window_sec: int = DEFAULT_WINDOW_SEC,
         robust_calibration: bool = True,
         scaler_type: str | None = None,
+        contamination: float = 0.01,
         mad_threshold: float = 4.0,
         max_reject_fraction: float = 0.25,
         min_retained_samples: int = 20,
     ):
         if window_sec <= 0:
             raise ValueError("window_sec must be > 0")
+        if not (0.0 < contamination < 0.5):
+            raise ValueError("contamination must be in (0.0, 0.5)")
         if mad_threshold <= 0:
             raise ValueError("mad_threshold must be > 0")
         if not (0.0 <= max_reject_fraction < 0.5):
@@ -81,6 +84,7 @@ class LiveMLEngine:
         self.model_path = model_path
         self.robust_calibration = robust_calibration
         self.scaler_type = "robust_mad" if robust_calibration else "standard"
+        self.contamination = float(contamination)
         self.mad_threshold = float(mad_threshold)
         self.max_reject_fraction = float(max_reject_fraction)
         self.min_retained_samples = int(min_retained_samples)
@@ -298,7 +302,7 @@ class LiveMLEngine:
             "scaler_type": self.scaler_type,
             "calibration_warning": calibration_warning,
         }
-        self._fit_and_save(X_train, contamination=0.01, metadata=meta)
+        self._fit_and_save(X_train, contamination=self.contamination, metadata=meta)
         return {
             "real_samples": real_count,
             "synthetic_samples": syn_count,

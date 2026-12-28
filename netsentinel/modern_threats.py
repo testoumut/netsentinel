@@ -52,16 +52,36 @@ def detect_icmp_tunneling(payload: bytes, size_threshold: int = 128, entropy_thr
 
 
 class C2BeaconTracker:
-    """Track connection timestamps per (src_ip, dst_ip) to detect periodic C2 beaconing (T1071)."""
+    """Track connection timestamps per (src_ip, dst_ip[, dport]) to detect tight & jittered C2 beaconing (T1071)."""
 
-    def __init__(self, min_hits: int = 6, max_jitter_sec: float = 1.5, min_interval_sec: float = 2.0):
+    def __init__(
+        self,
+        min_hits: int = 6,
+        max_jitter_sec: float = 1.5,
+        min_interval_sec: float = 2.0,
+        jittered_min_intervals: int = 8,
+        jittered_max_cv: float = 0.35,
+        jittered_min_median_sec: float = 5.0,
+        jittered_max_spread_ratio: float = 3.0,
+    ):
         self.min_hits = min_hits
         self.max_jitter_sec = max_jitter_sec
         self.min_interval_sec = min_interval_sec
-        self.history: dict[tuple[str, str], list[float]] = defaultdict(list)
+        self.jittered_min_intervals = jittered_min_intervals
+        self.jittered_max_cv = jittered_max_cv
+        self.jittered_min_median_sec = jittered_min_median_sec
+        self.jittered_max_spread_ratio = jittered_max_spread_ratio
+        self._max_history = max(12, jittered_min_intervals + 4)
+        self.history: dict[tuple, list[float]] = defaultdict(list)
 
-    def record_and_check(self, src_ip: str, dst_ip: str, ts: float) -> tuple[bool, str]:
-        key = (src_ip, dst_ip)
+    def record_and_check(
+        self,
+        src_ip: str,
+        dst_ip: str,
+        ts: float,
+        dport: int | None = None,
+    ) -> tuple[bool, str]:
+        key: tuple = (src_ip, dst_ip) if dport is None else (src_ip, dst_ip, dport)
         _cap_dict(self.history)
         times = self.history[key]
 
@@ -69,7 +89,7 @@ class C2BeaconTracker:
             return False, ""
 
         times.append(ts)
-        if len(times) > 12:
+        if len(times) > self._max_history:
             times.pop(0)
 
         if len(times) < self.min_hits:
@@ -78,10 +98,31 @@ class C2BeaconTracker:
         intervals = [times[i] - times[i - 1] for i in range(1, len(times))]
         avg_interval = statistics.mean(intervals)
         jitter = statistics.stdev(intervals) if len(intervals) > 1 else 999.0
+        target_label = f"{dst_ip}:{dport}" if dport is not None else dst_ip
 
-        if avg_interval >= self.min_interval_sec and jitter <= self.max_jitter_sec:
+        # 1. Rigid low-jitter periodic beaconing (classic fixed-sleep C2; require <=25% relative CV too)
+        cv = (jitter / avg_interval) if avg_interval > 0 else 999.0
+        if avg_interval >= self.min_interval_sec and jitter <= self.max_jitter_sec and cv <= 0.25:
             self.history[key] = [ts]
-            return True, f"C2 Beaconing suspected to {dst_ip} (avg interval={avg_interval:.1f}s, jitter={jitter:.2f}s)"
+            return True, f"C2 Beaconing suspected to {target_label} (avg interval={avg_interval:.1f}s, jitter={jitter:.2f}s)"
+
+        # 2. Proportional-jitter periodic beaconing (Cobalt Strike / Sliver 20%-35% jitter)
+        if len(intervals) >= self.jittered_min_intervals and avg_interval > 0:
+            med_interval = statistics.median(intervals)
+            min_iv = min(intervals)
+            max_iv = max(intervals)
+            spread_ratio = (max_iv / min_iv) if min_iv > 0 else 999.0
+            if (
+                med_interval >= self.jittered_min_median_sec
+                and cv <= self.jittered_max_cv
+                and spread_ratio <= self.jittered_max_spread_ratio
+            ):
+                self.history[key] = [ts]
+                return (
+                    True,
+                    f"Jittered C2 Beaconing suspected to {target_label} "
+                    f"(median={med_interval:.1f}s, stdev={jitter:.2f}s, CV={cv:.2f}, spread={spread_ratio:.2f}x)",
+                )
 
         return False, ""
 
