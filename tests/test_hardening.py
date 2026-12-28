@@ -57,6 +57,7 @@ def test_log_rotation_for_alerts_and_cef():
                     "reason": f"CEF rotation test {i} " + ("y" * 60),
                 })
                 assert f"|{__version__}|" in line
+                assert f"src=10.0.1.{i + 1} smac=Unknown " in line
         finally:
             siem.close()
 

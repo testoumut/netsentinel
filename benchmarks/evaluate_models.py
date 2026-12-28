@@ -86,7 +86,7 @@ def rule_based_predict(df: pd.DataFrame) -> np.ndarray:
 
 
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
-    tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+    tn, fp, _fn, _tp = confusion_matrix(y_true, y_pred).ravel()
     fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
     return {
         "precision": round(precision_score(y_true, y_pred, zero_division=0), 4),

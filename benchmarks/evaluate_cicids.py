@@ -33,7 +33,7 @@ def rule_based_flow_predict(df: pd.DataFrame) -> np.ndarray:
 
 
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray, y_score: np.ndarray | None = None) -> dict:
-    tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+    tn, fp, _fn, _tp = confusion_matrix(y_true, y_pred).ravel()
     fpr_val = fp / (fp + tn) if (fp + tn) > 0 else 0.0
     roc_auc = None
     if y_score is not None:

@@ -134,7 +134,7 @@ def generate_synthetic_ids_dataset(n_samples: int = 20_000) -> tuple[pd.DataFram
 
 
 def evaluate_predictions(name: str, y_true: np.ndarray, y_pred: np.ndarray, scores: np.ndarray, latency_ms_per_1k: float) -> dict:
-    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    tn, fp, _fn, _tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
     fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
     try:
         auc = float(roc_auc_score(y_true, scores)) if len(np.unique(y_true)) == 2 else 0.0

@@ -44,7 +44,7 @@ class SIEMExporter:
         name = _cef_escape(alert.get("reason", "Network Threat")[:80])
 
         ext_parts = [
-            f"src={_cef_escape(alert.get('source', '0.0.0.0'))}"  # nosec B104,
+            f"src={_cef_escape(alert.get('source', '0.0.0.0'))}",  # nosec B104
             f"smac={_cef_escape(alert.get('mac', 'Unknown'))}",
             f"shost={_cef_escape(alert.get('hostname', 'Unknown'))}",
             f"act={_cef_escape(alert.get('action', 'ALERT ONLY'))}",
