@@ -200,12 +200,16 @@ def run_calibration(
 
     engine = LiveMLEngine(model_path=model_path, window_sec=slice_sec)
     stats = engine.train_from_samples(samples, window_sec=slice_sec)
-    if stats["used_synthetic_fallback"]:
-        console.print(f"[bold yellow][!] Calibration WARNING ({stats['calibration_source']}):[/bold yellow] {stats['warning']}")
+    if stats.get("calibration_warning"):
+        console.print(
+            f"[bold yellow][!] Calibration WARNING ({stats['calibration_source']}):[/bold yellow] "
+            f"{stats['calibration_warning']}"
+        )
     console.print(
         f"[bold green][+] Calibration saved![/bold green] "
-        f"Source: {stats['calibration_source']} | Window: {stats['window_sec']}s | "
+        f"Source: {stats['calibration_source']} | Scaler: {stats['scaler_type']} | Window: {stats['window_sec']}s | "
         f"Real profiles: {stats['real_samples']} | Synthetic: {stats['synthetic_samples']} | "
+        f"Rejected outliers: {stats['rejected_outlier_windows']} | "
         f"Training set: {stats['total_samples']} | Saved: {stats['model_path']}"
     )
     return stats
