@@ -66,6 +66,10 @@ class PolicyConfig:
     flow_max_flows: int = 5000
     flow_idle_timeout_sec: float = 300.0
 
+    # Local IOC threat-intel & declarative custom rule paths
+    ioc_feeds: list[str] = field(default_factory=list)
+    rule_paths: list[str] = field(default_factory=list)
+
     # Kill-chain, IPS & ML parameters
     killchain_window_sec: float = 120.0
     killchain_min_stages: int = 3
@@ -160,6 +164,10 @@ class PolicyConfig:
             isinstance(s, str) for s in self.trusted_dhcp_servers
         ):
             raise ValueError("Policy field 'trusted_dhcp_servers' must be a list of strings")
+        for list_field in ("ioc_feeds", "rule_paths"):
+            vals = getattr(self, list_field)
+            if not isinstance(vals, list) or not all(isinstance(s, str) for s in vals):
+                raise ValueError(f"Policy field {list_field!r} must be a list of strings")
 
         return self
 

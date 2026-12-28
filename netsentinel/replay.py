@@ -150,6 +150,8 @@ def replay_pcaps(
     policy: PolicyConfig | None = None,
     profile: str | None = None,
     config_path: str | None = None,
+    ioc_feeds: Sequence[str] | None = None,
+    rule_paths: Sequence[str] | None = None,
     replay_speed: str | float = 0.0,
     max_step_sleep_sec: float = 0.25,
     log_path: str = "logs/alerts.jsonl",
@@ -190,6 +192,8 @@ def replay_pcaps(
     daemon = NetSentinelDaemon(
         interface="replay",
         policy=resolved_policy,
+        ioc_feeds=list(ioc_feeds) if ioc_feeds else None,
+        rule_paths=list(rule_paths) if rule_paths else None,
         log_path=paths["log_path"],
         cef_path=paths["cef_path"],
         db_path=paths["db_path"],
@@ -270,6 +274,8 @@ def run_demo_replay(
     policy: PolicyConfig | None = None,
     profile: str | None = "lab",
     config_path: str | None = None,
+    ioc_feeds: Sequence[str] | None = None,
+    rule_paths: Sequence[str] | None = None,
     replay_speed: str | float = 0.0,
     log_path: str = "logs/alerts.jsonl",
     cef_path: str = "logs/alerts.cef",
@@ -291,6 +297,8 @@ def run_demo_replay(
             policy=policy,
             profile=profile,
             config_path=config_path,
+            ioc_feeds=ioc_feeds,
+            rule_paths=rule_paths,
             replay_speed=replay_speed,
             log_path=log_path,
             cef_path=cef_path,
@@ -312,6 +320,8 @@ def run_demo_replay(
             policy=policy,
             profile=profile,
             config_path=config_path,
+            ioc_feeds=ioc_feeds,
+            rule_paths=rule_paths,
             replay_speed=replay_speed,
             log_path=log_path,
             cef_path=cef_path,
@@ -334,6 +344,8 @@ def main() -> None:
     parser.add_argument("--demo", action="store_true", help="Generate and replay bundled adversarial demo scenarios")
     parser.add_argument("--profile", choices=sorted(POLICY_PROFILES.keys()), default=None, help="Policy profile (balanced, strict, lab)")
     parser.add_argument("--config", default=None, help="Optional JSON/YAML policy override file")
+    parser.add_argument("--ioc-feed", action="append", default=[], help="Local IOC feed file/dir (JSON/CSV/TXT, repeatable)")
+    parser.add_argument("--rules", action="append", default=[], help="Declarative custom rules file (JSON/YAML, repeatable)")
     parser.add_argument("--replay-speed", default="instant", help="Replay pacing: 'instant'/0 or multiplier (e.g. 1.0, 2.0)")
     parser.add_argument("--log", default="logs/alerts.jsonl", help="JSONL alert log output path")
     parser.add_argument("--cef-log", default="logs/alerts.cef", help="SIEM CEF log output path")
@@ -350,6 +362,8 @@ def main() -> None:
         run_demo_replay(
             profile=effective_profile,
             config_path=args.config,
+            ioc_feeds=args.ioc_feed,
+            rule_paths=args.rules,
             replay_speed=args.replay_speed,
             log_path=args.log,
             cef_path=args.cef_log,
@@ -365,6 +379,8 @@ def main() -> None:
         args.pcap,
         profile=args.profile,
         config_path=args.config,
+        ioc_feeds=args.ioc_feed,
+        rule_paths=args.rules,
         replay_speed=args.replay_speed,
         log_path=args.log,
         cef_path=args.cef_log,

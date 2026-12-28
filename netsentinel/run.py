@@ -22,19 +22,24 @@ def main():
     parser.add_argument("--replay", type=str, metavar="PCAP", help="Rootless PCAP replay mode (no sudo required)")
     parser.add_argument("--demo", action="store_true", help="Rootless demo mode: replay bundled adversarial PCAPs into Web SOC")
     parser.add_argument("--replay-speed", default="instant", help="Replay pacing: 'instant'/0 or multiplier (e.g. 1.0, 2.0)")
+    parser.add_argument("--eve", type=str, metavar="EVE_JSON", help="Suricata eve.json hybrid ingestion mode (no sudo required)")
+    parser.add_argument("--follow", action="store_true", help="Continuously tail --eve with rotation awareness")
+    parser.add_argument("--ioc-feed", action="append", default=[], help="Local IOC feed file/dir (JSON/CSV/TXT, repeatable)")
+    parser.add_argument("--rules", action="append", default=[], help="Declarative custom rules file (JSON/YAML, repeatable)")
     parser.add_argument("--log", default="logs/alerts.jsonl", help="JSONL alert log path")
     parser.add_argument("--cef-log", default="logs/alerts.cef", help="SIEM CEF log path")
     parser.add_argument("--db", default="logs/state.db", help="SQLite state DB path")
-    parser.add_argument("--exit-after-replay", action="store_true", help="Exit automatically after --demo/--replay completes")
+    parser.add_argument("--exit-after-replay", action="store_true", help="Exit automatically after --demo/--replay/--eve completes")
     args = parser.parse_args()
 
-    is_replay_mode = bool(args.demo or args.replay)
+    is_replay_mode = bool(args.demo or args.replay or (args.eve and not args.follow))
+    is_rootless_mode = bool(args.demo or args.replay or args.eve)
 
     eff_log = args.log
     eff_cef = args.cef_log
     eff_db = args.db
     eff_evidence = "logs/evidence"
-    if is_replay_mode:
+    if is_rootless_mode:
         resolved = resolve_replay_artifact_paths(log_path=args.log, cef_path=args.cef_log, db_path=args.db)
         eff_log = resolved["log_path"]
         eff_cef = resolved["cef_path"]
@@ -52,17 +57,25 @@ def main():
         daemon_cmd.extend(["--profile", args.profile])
     if args.config:
         daemon_cmd.extend(["--config", args.config])
+    for feed in args.ioc_feed:
+        daemon_cmd.extend(["--ioc-feed", feed])
+    for rule_file in args.rules:
+        daemon_cmd.extend(["--rules", rule_file])
     if args.threshold is not None:
         daemon_cmd.extend(["--threshold", str(args.threshold)])
     if args.window is not None:
         daemon_cmd.extend(["--window", str(args.window)])
     if args.auto_block:
         daemon_cmd.append("--auto-block")
-    if args.demo:
+    if args.eve:
+        daemon_cmd.extend(["--eve", args.eve])
+        if args.follow:
+            daemon_cmd.append("--follow")
+    elif args.demo:
         daemon_cmd.append("--demo")
     elif args.replay:
         daemon_cmd.extend(["--replay", args.replay])
-    if is_replay_mode:
+    if args.demo or args.replay:
         daemon_cmd.extend(["--replay-speed", str(args.replay_speed)])
 
     web_cmd = [sys.executable, "-m", "netsentinel.web"]
@@ -70,7 +83,9 @@ def main():
     web_env["NETSENTINEL_ALERTS_PATH"] = eff_log
     web_env["NETSENTINEL_EVIDENCE_DIR"] = eff_evidence
 
-    if is_replay_mode:
+    if args.eve:
+        console.print("[bold green][*] Launching NetSentinel Suricata Hybrid Stack (eve.json + Web SOC)...[/bold green]")
+    elif is_replay_mode:
         console.print("[bold green][*] Launching NetSentinel Rootless Replay/Demo Stack (no sudo required)...[/bold green]")
     else:
         console.print("[bold green][*] Launching NetSentinel Full Stack...[/bold green]")

@@ -36,11 +36,13 @@ from netsentinel.correlation import (
 )
 from netsentinel.config import POLICY_PROFILES, PolicyConfig, load_policy
 from netsentinel.flows import FlowTable
+from netsentinel.ioc import IOCMatcher
 from netsentinel.log_utils import (
     DEFAULT_BACKUP_COUNT,
     DEFAULT_MAX_LOG_BYTES,
     append_rotating_line,
 )
+from netsentinel.rules import CustomRuleEngine
 
 console = Console()
 
@@ -238,6 +240,8 @@ class NetSentinelDaemon:
         *,
         policy: PolicyConfig | None = None,
         profile: str | None = None,
+        ioc_feeds: list[str] | tuple[str, ...] | None = None,
+        rule_paths: list[str] | tuple[str, ...] | None = None,
         ips_state_path: str = "logs/blocked_ips.json",
         ips_cmd_path: str = "logs/ips_commands.jsonl",
         evidence_dir: str = "logs/evidence",
@@ -379,6 +383,15 @@ class NetSentinelDaemon:
                 else resolved_policy.flow_idle_timeout_sec
             ),
         )
+        self.ioc_matcher = IOCMatcher(cooldown_sec=60.0)
+        all_ioc_feeds = list(resolved_policy.ioc_feeds) + list(ioc_feeds or [])
+        if all_ioc_feeds:
+            self.ioc_matcher.load_feeds(all_ioc_feeds)
+
+        self.rule_engine = CustomRuleEngine()
+        all_rule_paths = list(resolved_policy.rule_paths) + list(rule_paths or [])
+        if all_rule_paths:
+            self.rule_engine.load_files(all_rule_paths)
 
         self.arp_table: dict[str, str] = {}
         self.ip_macs: dict[str, str] = {}
@@ -618,6 +631,30 @@ class NetSentinelDaemon:
         self.win_fin.clear()
         self.win_xmas.clear()
 
+    def _evaluate_ioc_and_rules(self, event: dict, event_type: str, now_ts: float) -> None:
+        if self.ioc_matcher.total_indicators > 0:
+            for hit in self.ioc_matcher.evaluate_event(event, now_ts=now_ts):
+                self.emit_alert(
+                    hit["source"],
+                    hit["severity"],
+                    hit["mitre"],
+                    hit["reason"],
+                    cooldown_key=hit["cooldown_key"],
+                    cooldown_sec=int(self.ioc_matcher.cooldown_sec),
+                    now_ts=now_ts,
+                )
+        if self.rule_engine.rules:
+            for hit in self.rule_engine.evaluate(event, event_type=event_type, now_ts=now_ts):
+                self.emit_alert(
+                    hit["source"],
+                    hit["severity"],
+                    hit["mitre"],
+                    hit["reason"],
+                    cooldown_key=hit["cooldown_key"],
+                    cooldown_sec=hit["cooldown_sec"],
+                    now_ts=now_ts,
+                )
+
     def process_packet(self, pkt, now_ts: float | None = None) -> None:
         now_ts = time.time() if now_ts is None else now_ts
         if self.last_tick is None:
@@ -731,6 +768,19 @@ class NetSentinelDaemon:
                         cooldown_sec=10,
                         now_ts=now_ts,
                     )
+                if self.ioc_matcher.total_indicators > 0 or self.rule_engine.rules:
+                    dns_event = {
+                        "event_type": "dns",
+                        "src_ip": src_ip,
+                        "dst_ip": pkt[IP].dst,
+                        "dest_ip": pkt[IP].dst,
+                        "dst_port": 53,
+                        "dest_port": 53,
+                        "proto": "UDP",
+                        "dns_query": qname,
+                        "dns": {"rrname": qname.rstrip(".")},
+                    }
+                    self._evaluate_ioc_and_rules(dns_event, "dns", now_ts)
             except Exception:
                 pass
 
@@ -783,6 +833,22 @@ class NetSentinelDaemon:
                     cooldown_sec=60,
                     now_ts=now_ts,
                 )
+
+            if self.ioc_matcher.total_indicators > 0 or self.rule_engine.rules:
+                pkt_event = {
+                    "event_type": "packet",
+                    "src_ip": src_ip,
+                    "dst_ip": dst_ip,
+                    "dest_ip": dst_ip,
+                    "src_port": sport,
+                    "dst_port": dport,
+                    "dest_port": dport,
+                    "proto": "TCP",
+                    "length": len(pkt),
+                    "tls_sni": flow_rec.sni,
+                    "tls": {"sni": flow_rec.sni, "ja4": flow_rec.ja4},
+                }
+                self._evaluate_ioc_and_rules(pkt_event, "packet", now_ts)
 
             self.win_ports[src_ip].add(dport)
             self.win_pkts[src_ip] += 1
@@ -944,6 +1010,8 @@ def run_daemon(
     *,
     profile: str | None = None,
     config_path: str | None = None,
+    ioc_feeds: list[str] | None = None,
+    rule_paths: list[str] | None = None,
 ) -> None:
     STOP_EVENT.clear()
     if threading.current_thread() is threading.main_thread():
@@ -963,6 +1031,8 @@ def run_daemon(
         syslog_port=syslog_port,
         profile=profile,
         config_path=config_path if config_path is not None else "config.json",
+        ioc_feeds=ioc_feeds,
+        rule_paths=rule_paths,
         stop_event=STOP_EVENT,
         start_workers=True,
     )
@@ -1007,10 +1077,49 @@ def main():
     parser.add_argument("--replay", type=str, metavar="PCAP", help="Rootless offline replay of a .pcap file (forces IPS dry-run)")
     parser.add_argument("--demo", action="store_true", help="Rootless demo mode: generate and replay bundled adversarial scenarios")
     parser.add_argument("--replay-speed", default="instant", help="Replay pacing: 'instant'/0 or positive speed multiplier (e.g. 1.0, 2.0)")
+    parser.add_argument("--eve", type=str, metavar="EVE_JSON", help="Suricata eve.json hybrid ingestion path (rootless)")
+    parser.add_argument("--follow", action="store_true", help="Continuously tail --eve with rotation awareness")
+    parser.add_argument("--ioc-feed", action="append", default=[], help="Local IOC feed file/dir (JSON/CSV/TXT, repeatable)")
+    parser.add_argument("--rules", action="append", default=[], help="Declarative custom rules file (JSON/YAML, repeatable)")
     args = parser.parse_args()
 
     if args.unblock_all:
         console.print(f"[bold cyan][*] {ActiveDefenseIPS.flush_all_blocks()}[/bold cyan]")
+        return
+
+    if args.eve:
+        from netsentinel.suricata import ingest_eve_file
+
+        STOP_EVENT.clear()
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, _handle_sigint)
+            signal.signal(signal.SIGTERM, _handle_sigint)
+
+        overrides = {}
+        if args.window is not None:
+            overrides["ml_window_sec"] = args.window
+        if args.slow_window is not None:
+            overrides["slow_scan_window_sec"] = args.slow_window
+        if args.threshold is not None:
+            overrides["port_scan_threshold"] = args.threshold
+            overrides["slow_scan_port_threshold"] = args.threshold
+        policy = load_policy(profile=args.profile, config_path=args.config, overrides=overrides)
+        ingest_eve_file(
+            args.eve,
+            follow=args.follow,
+            policy=policy,
+            ioc_feeds=args.ioc_feed,
+            rule_paths=args.rules,
+            log_path=args.log,
+            cef_path=args.cef_log,
+            db_path=args.db,
+            auto_block=args.auto_block,
+            dry_run_ips=not (args.follow and args.auto_block),
+            syslog_host=args.syslog_host,
+            syslog_port=args.syslog_port,
+            enable_console=True,
+            stop_event=STOP_EVENT,
+        )
         return
 
     if args.demo or args.replay:
@@ -1030,6 +1139,8 @@ def main():
             policy = load_policy(profile=effective_profile, config_path=args.config, overrides=overrides)
             run_demo_replay(
                 policy=policy,
+                ioc_feeds=args.ioc_feed,
+                rule_paths=args.rules,
                 replay_speed=args.replay_speed,
                 log_path=args.log,
                 cef_path=args.cef_log,
@@ -1044,6 +1155,8 @@ def main():
         replay_pcaps(
             [args.replay],
             policy=policy,
+            ioc_feeds=args.ioc_feed,
+            rule_paths=args.rules,
             replay_speed=args.replay_speed,
             log_path=args.log,
             cef_path=args.cef_log,
@@ -1072,6 +1185,8 @@ def main():
         args.syslog_port,
         profile=args.profile,
         config_path=args.config,
+        ioc_feeds=args.ioc_feed,
+        rule_paths=args.rules,
     )
 
 
