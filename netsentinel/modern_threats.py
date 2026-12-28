@@ -114,7 +114,7 @@ class FloodTracker:
 
 
 class BruteForceTracker:
-    """Detect rapid authentication attempts on SSH/RDP/FTP/Telnet/VNC ports (T1110)."""
+    """Detect rapid TCP SYN connection bursts on auth ports (SSH/RDP/FTP/Telnet/VNC) (T1110)."""
 
     AUTH_PORTS = {21: "FTP", 22: "SSH", 23: "Telnet", 3389: "RDP", 5900: "VNC"}
 
@@ -140,7 +140,7 @@ class BruteForceTracker:
             count = len(q)
             q.clear()
             svc = self.AUTH_PORTS[dport]
-            return True, f"{svc} Brute-Force suspected on port {dport} ({count} SYN attempts in {self.window_sec:.0f}s)"
+            return True, f"{svc} Connection Burst / Brute-Force suspected on port {dport} ({count} SYN attempts in {self.window_sec:.0f}s)"
         return False, ""
 
 
@@ -158,6 +158,7 @@ class LateralMovementTracker:
         if dport not in self.LATERAL_PORTS:
             return False, ""
 
+        _cap_dict(self.targets)
         host_map = self.targets[src_ip]
         host_map[dst_ip] = ts
 
@@ -174,7 +175,7 @@ class LateralMovementTracker:
 
 
 class DHCPMonitor:
-    """Detects Rogue DHCP servers (MAC+IP validation & allowlist) and DHCP Starvation."""
+    """Detects Rogue DHCP servers (MAC+IP validation & allowlist) and DHCP Starvation with cooldown."""
 
     def __init__(
         self,
@@ -182,12 +183,15 @@ class DHCPMonitor:
         window_sec: float = 10.0,
         starvation_window: float | None = None,
         trusted_servers: set[str] | None = None,
+        cooldown_sec: float = 20.0,
     ):
         self.starvation_threshold = starvation_threshold
         self.window_sec = starvation_window if starvation_window is not None else window_sec
         self.trusted_servers: set[str] = {s.lower() for s in (trusted_servers or [])}
+        self.cooldown_sec = cooldown_sec
         self.known_servers: dict[str, str] = {}  # server_ip -> server_mac
         self.discover_events: deque[float] = deque()
+        self._last_starvation_alert_ts: float | None = None
 
     def record_server_reply(self, server_mac: str, server_ip: str) -> tuple[bool, str]:
         mac_l = (server_mac or "unknown").lower()
@@ -217,5 +221,10 @@ class DHCPMonitor:
         while self.discover_events and self.discover_events[0] < cutoff:
             self.discover_events.popleft()
         if len(self.discover_events) >= self.starvation_threshold:
-            return True, f"DHCP Starvation suspected ({len(self.discover_events)} DISCOVERs in {int(self.window_sec)}s)"
+            if self._last_starvation_alert_ts is not None and (ts - self._last_starvation_alert_ts) < self.cooldown_sec:
+                return False, ""
+            count = len(self.discover_events)
+            self.discover_events.clear()
+            self._last_starvation_alert_ts = ts
+            return True, f"DHCP Starvation suspected ({count} DISCOVERs in {int(self.window_sec)}s)"
         return False, ""

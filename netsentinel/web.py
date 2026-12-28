@@ -1,5 +1,4 @@
 from netsentinel import __version__
-import json
 import os
 import secrets
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -7,6 +6,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 import uvicorn
 from netsentinel.ips import enqueue_ips_command
+from netsentinel.log_utils import DEFAULT_MAX_TAIL_READ_BYTES, tail_jsonl
 
 app = FastAPI(title="NetSentinel", version=__version__)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
@@ -21,26 +21,23 @@ def require_auth(x_api_key: str | None) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing X-API-Key")
 
 
-def load_alerts(limit: int = 300) -> list[dict]:
-    if not os.path.exists(ALERTS_PATH):
-        return []
-    alerts = []
-    with open(ALERTS_PATH, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                alerts.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return list(reversed(alerts[-limit:]))
+def load_alerts(
+    limit: int = 300,
+    alerts_path: str | None = None,
+    max_read_bytes: int = DEFAULT_MAX_TAIL_READ_BYTES,
+) -> list[dict]:
+    """Load up to `limit` newest alerts using a bounded tail read."""
+    path = alerts_path or ALERTS_PATH
+    return tail_jsonl(path, limit=limit, max_read_bytes=max_read_bytes)
 
 
 @app.get("/api/alerts")
-def get_alerts(x_api_key: str | None = Header(default=None)):
+def get_alerts(
+    limit: int = Query(default=300, ge=1, le=1000),
+    x_api_key: str | None = Header(default=None),
+):
     require_auth(x_api_key)
-    return {"alerts": load_alerts()}
+    return {"alerts": load_alerts(limit=limit)}
 
 
 @app.get("/api/evidence/{filename}")
@@ -49,8 +46,9 @@ def download_evidence(filename: str, x_api_key: str | None = Header(default=None
     safe_name = os.path.basename(filename)
     if not safe_name.endswith(".pcap"):
         raise HTTPException(status_code=400, detail="Only .pcap files are allowed.")
-    full_path = os.path.abspath(os.path.join(EVIDENCE_DIR, safe_name))
-    if not full_path.startswith(EVIDENCE_DIR) or not os.path.isfile(full_path):
+    evidence_root = os.path.abspath(EVIDENCE_DIR)
+    full_path = os.path.abspath(os.path.join(evidence_root, safe_name))
+    if os.path.commonpath([evidence_root, full_path]) != evidence_root or not os.path.isfile(full_path):
         raise HTTPException(status_code=404, detail="Evidence file not found.")
     return FileResponse(full_path, media_type="application/vnd.tcpdump.pcap", filename=safe_name)
 
@@ -302,9 +300,9 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
 
 <div class="toolbar">
-  <div class="brand">netsentinel <span class="ver">v15.1</span></div>
+  <div class="brand">netsentinel <span class="ver">v__VERSION__</span></div>
   <div class="toolbar-mid">
-    <input id="filterInput" class="search-input" type="text" placeholder="Filter by IP, MITRE, hostname, reason..." oninput="applyFilter()" />
+    <input id="filterInput" class="search-input" type="text" placeholder="Filter by IP, MITRE, hostname, baseline deviation, reason..." oninput="applyFilter()" />
     <select id="sevFilter" class="sev-select" onchange="applyFilter()">
       <option value="ALL">ALL</option>
       <option value="CRITICAL">CRITICAL</option>
@@ -501,7 +499,7 @@ setInterval(fetchAlerts, 3000);
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTML_PAGE
+    return HTML_PAGE.replace("__VERSION__", __version__)
 
 
 def main():

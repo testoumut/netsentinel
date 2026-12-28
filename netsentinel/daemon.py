@@ -1,13 +1,12 @@
 from netsentinel import __version__
 import argparse
 import json
-import os
 import platform
 import queue
-import threading
 import signal
 import socket
 import subprocess
+import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -16,7 +15,7 @@ from rich.console import Console
 from rich.table import Table
 from netsentinel.vendor import resolve_vendor, guess_os_from_ttl
 from netsentinel.state import StateStore
-from netsentinel.ml_engine import LiveMLEngine
+from netsentinel.ml_engine import DEFAULT_MODEL_PATH, DEFAULT_WINDOW_SEC, LiveMLEngine
 from netsentinel.modern_threats import (
     detect_dns_tunneling,
     detect_icmp_tunneling,
@@ -32,6 +31,11 @@ from netsentinel.siem import SIEMExporter
 from netsentinel.correlation import AgentKillChainTracker, DistributedAttackTracker
 from netsentinel.config import load_config
 from netsentinel.flows import FlowTable
+from netsentinel.log_utils import (
+    DEFAULT_BACKUP_COUNT,
+    DEFAULT_MAX_LOG_BYTES,
+    append_rotating_line,
+)
 
 console = Console()
 
@@ -43,7 +47,10 @@ def _cap_map(m: dict, limit: int = 5000) -> None:
     if len(m) > limit:
         for k in list(m.keys())[: limit // 4]:
             m.pop(k, None)
+
+
 SPOOFABLE_MITRE = {"T1557.002", "T1498", "T1557", "T1046", "T1110"}
+
 
 def _handle_sigint(signum, frame):
     console.print("\n[bold cyan][*] Shutting down NetSentinel cleanly (flushing buffers)...[/bold cyan]")
@@ -75,10 +82,18 @@ def send_desktop_notification(title: str, message: str) -> None:
         pass
 
 
-def log_alert(log_path: str, alert: dict) -> None:
-    os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(alert) + "\n")
+def log_alert(
+    log_path: str,
+    alert: dict,
+    max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    backup_count: int = DEFAULT_BACKUP_COUNT,
+) -> None:
+    append_rotating_line(
+        log_path,
+        json.dumps(alert),
+        max_bytes=max_bytes,
+        backup_count=backup_count,
+    )
 
 
 def print_alert_row(alert: dict) -> None:
@@ -89,7 +104,7 @@ def print_alert_row(alert: dict) -> None:
     table.add_column("Source IP")
     table.add_column("MAC / Vendor")
     table.add_column("Action")
-    table.add_column("Reasons / XAI")
+    table.add_column("Reasons / Baseline Deviation (XAI)")
 
     sev = alert["severity"]
     sev_style = "bold red" if sev == "CRITICAL" else ("bold yellow" if sev == "HIGH" else "bold magenta")
@@ -112,12 +127,30 @@ def print_alert_row(alert: dict) -> None:
     console.print(table)
 
 
-def run_calibration(interface: str, duration_sec: int, slice_sec: int = 5) -> None:
-    """Capture live normal LAN traffic and calibrate the Isolation Forest model."""
-    signal.signal(signal.SIGINT, _handle_sigint)
-    signal.signal(signal.SIGTERM, _handle_sigint)
+def run_calibration(
+    interface: str,
+    duration_sec: int,
+    slice_sec: int = DEFAULT_WINDOW_SEC,
+    model_path: str = DEFAULT_MODEL_PATH,
+) -> dict:
+    """Capture live normal LAN traffic and calibrate the Isolation Forest model with window parity."""
+    if duration_sec <= 0:
+        raise ValueError("duration_sec must be > 0")
+    if slice_sec <= 0:
+        raise ValueError("slice_sec must be > 0")
+    if duration_sec < slice_sec:
+        raise ValueError(
+            f"duration_sec ({duration_sec}s) must be >= slice_sec ({slice_sec}s) for calibration/live window parity"
+        )
+
+    STOP_EVENT.clear()
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _handle_sigint)
+        signal.signal(signal.SIGTERM, _handle_sigint)
+
     console.print(
-        f"[bold cyan][*] Starting ML Calibration[/bold cyan] | Interface: {interface} | Duration: {duration_sec}s"
+        f"[bold cyan][*] Starting ML Calibration[/bold cyan] | Interface: {interface} | "
+        f"Duration: {duration_sec}s | Slice Window: {slice_sec}s"
     )
     console.print("[dim]Browse normally (YouTube, web, etc.) so NetSentinel learns your baseline traffic...[/dim]")
 
@@ -125,7 +158,14 @@ def run_calibration(interface: str, duration_sec: int, slice_sec: int = 5) -> No
     slices = max(1, duration_sec // slice_sec)
 
     for i in range(slices):
-        packets = sniff(iface=interface, timeout=slice_sec, store=True)
+        if STOP_EVENT.is_set():
+            break
+        packets = sniff(
+            iface=interface,
+            timeout=slice_sec,
+            store=True,
+            stop_filter=lambda _: STOP_EVENT.is_set(),
+        )
         ip_ports = defaultdict(set)
         ip_pkts = defaultdict(int)
         ip_bytes = defaultdict(int)
@@ -158,12 +198,644 @@ def run_calibration(interface: str, duration_sec: int, slice_sec: int = 5) -> No
 
         console.print(f"  [{i + 1}/{slices}] Captured {len(packets)} packets | Total host profiles: {len(samples)}")
 
-    engine = LiveMLEngine()
-    stats = engine.train_from_samples(samples)
+    engine = LiveMLEngine(model_path=model_path, window_sec=slice_sec)
+    stats = engine.train_from_samples(samples, window_sec=slice_sec)
+    if stats["used_synthetic_fallback"]:
+        console.print(f"[bold yellow][!] Calibration WARNING ({stats['calibration_source']}):[/bold yellow] {stats['warning']}")
     console.print(
-        f"[bold green][+] Calibration complete![/bold green] "
-        f"Real profiles: {stats['real_samples']} | Training set: {stats['total_samples']} | Saved: {stats['model_path']}"
+        f"[bold green][+] Calibration saved![/bold green] "
+        f"Source: {stats['calibration_source']} | Window: {stats['window_sec']}s | "
+        f"Real profiles: {stats['real_samples']} | Synthetic: {stats['synthetic_samples']} | "
+        f"Training set: {stats['total_samples']} | Saved: {stats['model_path']}"
     )
+    return stats
+
+
+class NetSentinelDaemon:
+    """Modular real-time packet detection, correlation, async alerting, and IPS daemon."""
+
+    def __init__(
+        self,
+        interface: str = "en0",
+        window_sec: int = DEFAULT_WINDOW_SEC,
+        slow_window_sec: int = 900,
+        log_path: str = "logs/alerts.jsonl",
+        cef_path: str = "logs/alerts.cef",
+        db_path: str = "logs/state.db",
+        port_threshold: int = 15,
+        auto_block: bool = False,
+        syslog_host: str | None = None,
+        syslog_port: int = 514,
+        *,
+        ips_state_path: str = "logs/blocked_ips.json",
+        ips_cmd_path: str = "logs/ips_commands.jsonl",
+        evidence_dir: str = "logs/evidence",
+        model_path: str = DEFAULT_MODEL_PATH,
+        config_path: str = "config.json",
+        dry_run_ips: bool = False,
+        enable_notifications: bool = True,
+        enable_console: bool = True,
+        resolve_hostnames: bool = True,
+        alert_queue_maxsize: int = 500,
+        ips_queue_maxsize: int = 200,
+        log_max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+        log_backup_count: int = DEFAULT_BACKUP_COUNT,
+        flow_max_flows: int = 5000,
+        flow_exfil_bytes_threshold: int = 10_000_000,
+        flow_exfil_ratio_threshold: float = 10.0,
+        flow_idle_timeout_sec: float = 300.0,
+        stop_event: threading.Event | None = None,
+        start_workers: bool = True,
+    ):
+        if window_sec <= 0:
+            raise ValueError("window_sec must be > 0")
+        if slow_window_sec <= 0:
+            raise ValueError("slow_window_sec must be > 0")
+
+        self.interface = interface
+        self.window_sec = window_sec
+        self.slow_window_sec = slow_window_sec
+        self.log_path = log_path
+        self.cef_path = cef_path
+        self.db_path = db_path
+        self.port_threshold = port_threshold
+        self.auto_block = auto_block
+        self.ips_cmd_path = ips_cmd_path
+        self.enable_notifications = enable_notifications
+        self.enable_console = enable_console
+        self.resolve_hostnames = resolve_hostnames
+        self.log_max_bytes = log_max_bytes
+        self.log_backup_count = log_backup_count
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+
+        self.cfg = load_config(config_path)
+        self.ml_engine = LiveMLEngine(model_path=model_path, window_sec=window_sec)
+        self.state = StateStore(db_path=db_path)
+        self.c2_tracker = C2BeaconTracker(min_hits=6, max_jitter_sec=1.5)
+        self.flood_tracker = FloodTracker(
+            window_sec=5.0,
+            syn_threshold=int(self.cfg.get("syn_flood_threshold", 80)),
+            udp_threshold=120,
+        )
+        self.brute_tracker = BruteForceTracker(
+            window_sec=30.0,
+            threshold=int(self.cfg.get("brute_force_threshold", 12)),
+        )
+        self.lateral_tracker = LateralMovementTracker(window_sec=60.0, host_threshold=4)
+        self.dhcp_monitor = DHCPMonitor(
+            starvation_window=10.0,
+            starvation_threshold=15,
+            trusted_servers=set(self.cfg.get("trusted_dhcp_servers", [])),
+            cooldown_sec=20.0,
+        )
+        self.ips = ActiveDefenseIPS(
+            enabled=auto_block,
+            block_ttl_sec=int(self.cfg.get("ips_block_ttl_sec", 900)),
+            max_blocks_per_hour=int(self.cfg.get("ips_max_blocks_per_hour", 10)),
+            state_path=ips_state_path,
+            dry_run=dry_run_ips,
+        )
+        self.recorder = PacketFlightRecorder(max_packets=300, evidence_dir=evidence_dir)
+        self.siem = SIEMExporter(
+            cef_log_path=cef_path,
+            syslog_host=syslog_host,
+            syslog_port=syslog_port,
+            max_bytes=log_max_bytes,
+            backup_count=log_backup_count,
+        )
+        self.killchain_tracker = AgentKillChainTracker(window_sec=120.0, min_stages=3)
+        self.dist_tracker = DistributedAttackTracker(window_sec=15.0, min_sources=5, min_total_pkts=50)
+        self.flow_table = FlowTable(
+            max_flows=flow_max_flows,
+            exfil_bytes_threshold=flow_exfil_bytes_threshold,
+            exfil_ratio_threshold=flow_exfil_ratio_threshold,
+            idle_timeout_sec=flow_idle_timeout_sec,
+        )
+
+        self.arp_table: dict[str, str] = {}
+        self.ip_macs: dict[str, str] = {}
+        self.ip_ttls: dict[str, int] = {}
+        self.alert_cooldown: dict[str, float] = {}
+
+        self.win_ports: dict[str, set[int]] = defaultdict(set)
+        self.win_pkts: dict[str, int] = defaultdict(int)
+        self.win_bytes: dict[str, int] = defaultdict(int)
+        self.win_syn: dict[str, int] = defaultdict(int)
+        self.win_fin: dict[str, int] = defaultdict(int)
+        self.win_xmas: dict[str, int] = defaultdict(int)
+        self.db_buffer: list[tuple[float, str, int]] = []
+        self.last_tick: float | None = None
+
+        self.alert_queue: queue.Queue = queue.Queue(maxsize=alert_queue_maxsize)
+        self.dropped_alerts = 0
+        self.spilled_ips_commands = 0
+        self.emitted_alerts: list[dict] = []
+        self._emitted_lock = threading.Lock()
+
+        self.ips_queue: queue.Queue = queue.Queue(maxsize=ips_queue_maxsize)
+        self.ips_pending: set[str] = set()
+        self.ips_pending_lock = threading.Lock()
+
+        self.worker_thread: threading.Thread | None = None
+        self.ips_worker_thread: threading.Thread | None = None
+        self._shutdown_done = False
+
+        if start_workers:
+            self.start_workers()
+
+    def start_workers(self) -> None:
+        if self.worker_thread is None or not self.worker_thread.is_alive():
+            self.worker_thread = threading.Thread(target=self._alert_worker, daemon=True, name="ns-alert-worker")
+            self.worker_thread.start()
+        if self.ips_worker_thread is None or not self.ips_worker_thread.is_alive():
+            self.ips_worker_thread = threading.Thread(target=self._ips_worker, daemon=True, name="ns-ips-worker")
+            self.ips_worker_thread.start()
+
+    def _alert_worker(self) -> None:
+        while not (self.stop_event.is_set() and self.alert_queue.empty()):
+            try:
+                item = self.alert_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                src_ip, severity, mitre, reason, action, mac, ttl_val, os_override, dump_pcap = item
+                evidence_pcap = self.recorder.dump_evidence(src_ip, mitre) if dump_pcap else None
+                alert = {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "source": src_ip,
+                    "mac": mac,
+                    "vendor": resolve_vendor(mac),
+                    "os_guess": os_override or guess_os_from_ttl(ttl_val),
+                    "hostname": resolve_hostname(src_ip) if self.resolve_hostnames else "Unknown",
+                    "severity": severity,
+                    "mitre": mitre,
+                    "action": action,
+                    "reason": reason,
+                    "evidence_pcap": evidence_pcap,
+                }
+                with self._emitted_lock:
+                    self.emitted_alerts.append(alert)
+                if self.enable_console:
+                    print_alert_row(alert)
+                log_alert(
+                    self.log_path,
+                    alert,
+                    max_bytes=self.log_max_bytes,
+                    backup_count=self.log_backup_count,
+                )
+                self.siem.export(alert)
+                if self.enable_notifications:
+                    send_desktop_notification(f"NetSentinel [{severity} | {mitre}]", f"{src_ip}: {reason}")
+            except Exception as exc:
+                if self.enable_console:
+                    console.print(f"[red][!] Alert worker error (isolated): {exc}[/red]")
+            finally:
+                self.alert_queue.task_done()
+
+    def _ips_worker(self) -> None:
+        while not (self.stop_event.is_set() and self.ips_queue.empty()):
+            try:
+                target_ip = self.ips_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                _, msg = self.ips.block_ip(target_ip)
+                if self.enable_console:
+                    console.print(f"[cyan][*] Async IPS ({target_ip}): {msg}[/cyan]")
+            except Exception as exc:
+                if self.enable_console:
+                    console.print(f"[red][!] IPS worker error (isolated): {exc}[/red]")
+            finally:
+                with self.ips_pending_lock:
+                    self.ips_pending.discard(target_ip)
+                self.ips_queue.task_done()
+
+    def emit_alert(
+        self,
+        src_ip: str,
+        severity: str,
+        mitre: str,
+        reason: str,
+        cooldown_key: str,
+        cooldown_sec: int = 30,
+        os_override: str | None = None,
+        now_ts: float | None = None,
+    ) -> bool:
+        now_ts = time.time() if now_ts is None else now_ts
+        if now_ts < self.alert_cooldown.get(cooldown_key, 0):
+            return False
+        if len(self.alert_cooldown) > 10000:
+            for _k, _exp in list(self.alert_cooldown.items()):
+                if _exp <= now_ts:
+                    self.alert_cooldown.pop(_k, None)
+            if len(self.alert_cooldown) >= 10000:
+                for _k in list(self.alert_cooldown)[:2500]:
+                    self.alert_cooldown.pop(_k, None)
+        self.alert_cooldown[cooldown_key] = now_ts + cooldown_sec
+
+        action = "ALERT ONLY"
+        if self.auto_block and severity in ("HIGH", "CRITICAL") and mitre not in SPOOFABLE_MITRE:
+            with self.ips_pending_lock:
+                already_queued = src_ip in self.ips_pending
+                if not already_queued:
+                    self.ips_pending.add(src_ip)
+            if already_queued:
+                action = "BLOCK_PENDING (IPS)"
+            else:
+                try:
+                    self.ips_queue.put_nowait(src_ip)
+                    action = "BLOCK_QUEUED (IPS)"
+                except queue.Full:
+                    with self.ips_pending_lock:
+                        self.ips_pending.discard(src_ip)
+                    enqueue_ips_command("block", src_ip, cmd_path=self.ips_cmd_path)
+                    self.spilled_ips_commands += 1
+                    action = "BLOCK_SPILLED_TO_DISK (IPS)"
+
+        mac = self.ip_macs.get(src_ip, "Unknown")
+        try:
+            self.alert_queue.put(
+                (
+                    src_ip,
+                    severity,
+                    mitre,
+                    reason,
+                    action,
+                    mac,
+                    self.ip_ttls.get(src_ip),
+                    os_override,
+                    severity in ("HIGH", "CRITICAL"),
+                ),
+                timeout=0.05,
+            )
+        except queue.Full:
+            self.dropped_alerts += 1
+            if self.enable_console:
+                console.print(f"[yellow][!] Alert queue overflow (dropped={self.dropped_alerts})[/yellow]")
+
+        if mitre != "KILL-CHAIN":
+            is_chain, chain_reason = self.killchain_tracker.record_alert(src_ip, mitre, now_ts)
+            if is_chain:
+                self.emit_alert(
+                    src_ip,
+                    "CRITICAL",
+                    "KILL-CHAIN",
+                    chain_reason,
+                    cooldown_key=f"kc:{src_ip}",
+                    cooldown_sec=60,
+                    now_ts=now_ts,
+                )
+        return True
+
+    def run_tick(self, now_ts: float | None = None) -> None:
+        now_ts = time.time() if now_ts is None else now_ts
+        self.last_tick = now_ts
+        if self.db_buffer:
+            self.state.record_events(self.db_buffer)
+            self.db_buffer.clear()
+        self.state.prune_old(max_age_sec=3600, now=now_ts)
+        for target, msg in drain_ips_commands(self.ips, cmd_path=self.ips_cmd_path):
+            if self.enable_console:
+                console.print(f"[cyan][*] Web IPS command ({target}): {msg}[/cyan]")
+        for unblocked in self.ips.expire_blocks(now_ts):
+            if self.enable_console:
+                console.print(f"[dim][*] IPS TTL expired: automatically unblocked {unblocked}[/dim]")
+
+        for src_ip, ports in list(self.win_ports.items()):
+            pkt_count = self.win_pkts[src_ip]
+            avg_size = self.win_bytes[src_ip] / pkt_count if pkt_count else 0.0
+            stealth_count = self.win_fin[src_ip] + self.win_xmas[src_ip]
+
+            if len(ports) <= 2 and self.win_syn[src_ip] <= 3 and stealth_count == 0:
+                continue
+
+            is_ml_anomaly, ml_score, xai = self.ml_engine.score_host(
+                pkt_count=pkt_count,
+                unique_ports=len(ports),
+                syn_count=self.win_syn[src_ip],
+                stealth_count=stealth_count,
+                avg_pkt_size=avg_size,
+            )
+            if is_ml_anomaly and len(ports) < self.port_threshold:
+                self.emit_alert(
+                    src_ip,
+                    "MEDIUM",
+                    "T1595",
+                    f"ML Baseline Deviation (score={ml_score}) | {xai}",
+                    cooldown_key=f"ml:{src_ip}",
+                    cooldown_sec=45,
+                    now_ts=now_ts,
+                )
+
+        for src_ip, unique_ports in self.state.get_slow_scanners(
+            window_sec=self.slow_window_sec,
+            port_threshold=self.port_threshold,
+            now=now_ts,
+        ):
+            self.emit_alert(
+                src_ip,
+                "HIGH",
+                "T1595.001",
+                f"Low-and-Slow scan detected ({unique_ports} unique ports in {self.slow_window_sec // 60}m window)",
+                cooldown_key=f"slow:{src_ip}",
+                cooldown_sec=120,
+                now_ts=now_ts,
+            )
+
+        self.win_ports.clear()
+        self.win_pkts.clear()
+        self.win_bytes.clear()
+        self.win_syn.clear()
+        self.win_fin.clear()
+        self.win_xmas.clear()
+
+    def process_packet(self, pkt, now_ts: float | None = None) -> None:
+        now_ts = time.time() if now_ts is None else now_ts
+        if self.last_tick is None:
+            self.last_tick = now_ts
+        self.recorder.record(pkt)
+
+        # 1. Instant ARP Spoofing / MITM Check (T1557.002)
+        if pkt.haslayer(ARP) and pkt[ARP].op == 2:
+            src_ip = pkt[ARP].psrc
+            src_mac = pkt[ARP].hwsrc
+            _cap_map(self.ip_macs)
+            self.ip_macs[src_ip] = src_mac
+            if src_ip in self.arp_table and self.arp_table[src_ip] != src_mac:
+                self.emit_alert(
+                    src_ip,
+                    "CRITICAL",
+                    "T1557.002",
+                    f"ARP Spoofing / MITM: {src_ip} changed MAC {self.arp_table[src_ip]} -> {src_mac}",
+                    cooldown_key=f"arp:{src_ip}",
+                    cooldown_sec=15,
+                    os_override="N/A (Layer 2)",
+                    now_ts=now_ts,
+                )
+            _cap_map(self.arp_table)
+            self.arp_table[src_ip] = src_mac
+
+        # 2. Instant Rogue DHCP / DHCP Starvation Check (T1557)
+        if pkt.haslayer(DHCP) and pkt.haslayer(Ether):
+            src_mac = pkt[Ether].src
+            src_ip = pkt[IP].src if pkt.haslayer(IP) else "0.0.0.0"
+            _cap_map(self.ip_macs)
+            self.ip_macs[src_ip] = src_mac
+            for opt in pkt[DHCP].options:
+                if isinstance(opt, tuple) and opt[0] == "message-type":
+                    msg_type = opt[1]
+                    if msg_type == 1:
+                        is_starv, reason = self.dhcp_monitor.record_discover(now_ts)
+                        if is_starv:
+                            self.emit_alert(
+                                src_ip,
+                                "CRITICAL",
+                                "T1557",
+                                reason,
+                                cooldown_key="dhcp:starv",
+                                cooldown_sec=20,
+                                os_override="N/A (DHCP)",
+                                now_ts=now_ts,
+                            )
+                    elif msg_type in (2, 5):
+                        is_rogue, reason = self.dhcp_monitor.record_server_reply(src_mac, src_ip)
+                        if is_rogue:
+                            self.emit_alert(
+                                src_ip,
+                                "CRITICAL",
+                                "T1557",
+                                reason,
+                                cooldown_key=f"dhcp:rogue:{src_mac}",
+                                cooldown_sec=30,
+                                os_override="N/A (DHCP)",
+                                now_ts=now_ts,
+                            )
+                    break
+
+        # 3. Instant ICMP Tunneling Check (T1095)
+        if pkt.haslayer(IP) and pkt.haslayer(ICMP) and pkt.haslayer(Raw):
+            if pkt[ICMP].type == 8:
+                src_ip = pkt[IP].src
+                _cap_map(self.ip_ttls)
+                self.ip_ttls[src_ip] = int(pkt[IP].ttl)
+                if pkt.haslayer(Ether):
+                    _cap_map(self.ip_macs)
+                    self.ip_macs[src_ip] = pkt[Ether].src
+                is_icmp_tun, reason = detect_icmp_tunneling(bytes(pkt[Raw].load))
+                if is_icmp_tun:
+                    self.emit_alert(
+                        src_ip,
+                        "CRITICAL",
+                        "T1095",
+                        reason,
+                        cooldown_key=f"icmp:{src_ip}",
+                        cooldown_sec=15,
+                        now_ts=now_ts,
+                    )
+
+        # 4. Instant DNS Tunneling Check (T1071.004)
+        if pkt.haslayer(IP) and pkt.haslayer(DNS) and pkt.haslayer(DNSQR):
+            src_ip = pkt[IP].src
+            _cap_map(self.ip_ttls)
+            self.ip_ttls[src_ip] = int(pkt[IP].ttl)
+            if pkt.haslayer(Ether):
+                _cap_map(self.ip_macs)
+                self.ip_macs[src_ip] = pkt[Ether].src
+            try:
+                qname = pkt[DNSQR].qname.decode("utf-8", errors="ignore")
+                is_tunnel, reason = detect_dns_tunneling(qname)
+                if is_tunnel:
+                    self.emit_alert(
+                        src_ip,
+                        "CRITICAL",
+                        "T1071.004",
+                        reason,
+                        cooldown_key=f"dns:{src_ip}",
+                        cooldown_sec=10,
+                        now_ts=now_ts,
+                    )
+            except Exception:
+                pass
+
+        # 5. Instant UDP Flood Check (T1498)
+        if pkt.haslayer(IP) and pkt.haslayer(UDP):
+            src_ip = pkt[IP].src
+            dport = int(pkt[UDP].dport)
+            _cap_map(self.ip_ttls)
+            self.ip_ttls[src_ip] = int(pkt[IP].ttl)
+            if pkt.haslayer(Ether):
+                _cap_map(self.ip_macs)
+                self.ip_macs[src_ip] = pkt[Ether].src
+            is_uflood, reason = self.flood_tracker.record_and_check(src_ip, "UDP", dport, now_ts)
+            if is_uflood:
+                self.emit_alert(
+                    src_ip,
+                    "CRITICAL",
+                    "T1498",
+                    reason,
+                    cooldown_key=f"uflood:{src_ip}:{dport}",
+                    cooldown_sec=20,
+                    now_ts=now_ts,
+                )
+
+        # 6. Instant TCP Scan (T1046), SYN Flood (T1498), Connection Burst / Brute-Force (T1110),
+        #    Lateral Movement (T1021), C2 (T1071), Bidirectional Flows (T1567 / T1572 / T1219)
+        if pkt.haslayer(IP) and pkt.haslayer(TCP):
+            src_ip = pkt[IP].src
+            dst_ip = pkt[IP].dst
+            _cap_map(self.ip_ttls)
+            self.ip_ttls[src_ip] = int(pkt[IP].ttl)
+            if pkt.haslayer(Ether):
+                _cap_map(self.ip_macs)
+                self.ip_macs[src_ip] = pkt[Ether].src
+
+            sport = int(pkt[TCP].sport)
+            dport = int(pkt[TCP].dport)
+            flags = int(pkt[TCP].flags)
+            tcp_payload = bytes(pkt[Raw].load) if pkt.haslayer(Raw) else b""
+            flow_rec, flow_alerts = self.flow_table.update(
+                src_ip, dst_ip, sport, dport, "TCP", len(pkt), now_ts, tcp_payload
+            )
+            for sev, mitre_code, reason in flow_alerts:
+                self.emit_alert(
+                    flow_rec.src_ip,
+                    sev,
+                    mitre_code,
+                    reason,
+                    cooldown_key=f"flow:{flow_rec.src_ip}:{flow_rec.dst_ip}:{mitre_code}",
+                    cooldown_sec=60,
+                    now_ts=now_ts,
+                )
+
+            self.win_ports[src_ip].add(dport)
+            self.win_pkts[src_ip] += 1
+            self.win_bytes[src_ip] += len(pkt)
+            if (flags & 0x12) == 0x02 or flags in (0x00, 0x01, 0x29):
+                self.db_buffer.append((now_ts, src_ip, dport))
+
+            if (flags & 0x12) == 0x02:
+                self.win_syn[src_ip] += 1
+
+                is_dist, dist_reason = self.dist_tracker.record_and_check(src_ip, dst_ip, dport, now_ts)
+                if is_dist:
+                    self.emit_alert(
+                        src_ip,
+                        "CRITICAL",
+                        "T1498",
+                        dist_reason,
+                        cooldown_key=f"dist:{dst_ip}:{dport}",
+                        cooldown_sec=30,
+                        now_ts=now_ts,
+                    )
+
+                is_sflood, sf_reason = self.flood_tracker.record_and_check(src_ip, "SYN", dport, now_ts)
+                if is_sflood:
+                    self.emit_alert(
+                        src_ip,
+                        "CRITICAL",
+                        "T1498",
+                        sf_reason,
+                        cooldown_key=f"sflood:{src_ip}:{dport}",
+                        cooldown_sec=20,
+                        now_ts=now_ts,
+                    )
+
+                is_brute, bf_reason = self.brute_tracker.record_and_check(src_ip, dport, now_ts)
+                if is_brute:
+                    self.emit_alert(
+                        src_ip,
+                        "HIGH",
+                        "T1110",
+                        bf_reason,
+                        cooldown_key=f"brute:{src_ip}:{dport}",
+                        cooldown_sec=30,
+                        now_ts=now_ts,
+                    )
+
+                is_lat, lat_reason = self.lateral_tracker.record_and_check(src_ip, dst_ip, dport, now_ts)
+                if is_lat:
+                    self.emit_alert(
+                        src_ip,
+                        "CRITICAL",
+                        "T1021",
+                        lat_reason,
+                        cooldown_key=f"lat:{src_ip}:{dport}",
+                        cooldown_sec=30,
+                        now_ts=now_ts,
+                    )
+
+                is_beacon, b_reason = self.c2_tracker.record_and_check(src_ip, dst_ip, now_ts)
+                if is_beacon:
+                    self.emit_alert(
+                        src_ip,
+                        "HIGH",
+                        "T1071",
+                        b_reason,
+                        cooldown_key=f"c2:{src_ip}:{dst_ip}",
+                        cooldown_sec=60,
+                        now_ts=now_ts,
+                    )
+
+            elif flags == 0x01:
+                self.win_fin[src_ip] += 1
+            elif flags == 0x29:
+                self.win_xmas[src_ip] += 1
+
+            if len(self.win_ports[src_ip]) >= self.port_threshold and self.win_syn[src_ip] >= 5:
+                self.emit_alert(
+                    src_ip,
+                    "HIGH",
+                    "T1046",
+                    f"Instant Port Scan ({len(self.win_ports[src_ip])} unique ports; SYN={self.win_syn[src_ip]})",
+                    cooldown_key=f"scan:{src_ip}",
+                    cooldown_sec=20,
+                    now_ts=now_ts,
+                )
+            elif self.win_fin[src_ip] >= 5:
+                self.emit_alert(
+                    src_ip,
+                    "HIGH",
+                    "T1046",
+                    f"Instant Stealth FIN scan ({self.win_fin[src_ip]} FIN packets)",
+                    cooldown_key=f"fin:{src_ip}",
+                    cooldown_sec=20,
+                    now_ts=now_ts,
+                )
+            elif self.win_xmas[src_ip] >= 5:
+                self.emit_alert(
+                    src_ip,
+                    "HIGH",
+                    "T1046",
+                    f"Instant Stealth Xmas scan ({self.win_xmas[src_ip]} Xmas packets)",
+                    cooldown_key=f"xmas:{src_ip}",
+                    cooldown_sec=20,
+                    now_ts=now_ts,
+                )
+
+        # 7. Periodic Tick (SQLite Slow-Scan + Calibrated ML with XAI)
+        if now_ts - self.last_tick >= self.window_sec:
+            self.run_tick(now_ts=now_ts)
+
+    def on_packet(self, pkt) -> None:
+        self.process_packet(pkt)
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        try:
+            if self.db_buffer:
+                self.state.record_events(self.db_buffer)
+                self.db_buffer.clear()
+        finally:
+            self.stop_event.set()
+            if self.ips_worker_thread is not None and self.ips_worker_thread.is_alive():
+                self.ips_worker_thread.join(timeout=timeout)
+            if self.worker_thread is not None and self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=timeout)
+            self.siem.close()
+            if hasattr(self.state, "close"):
+                self.state.close()
 
 
 def run_daemon(
@@ -178,384 +850,48 @@ def run_daemon(
     syslog_host: str | None = None,
     syslog_port: int = 514,
 ) -> None:
-    signal.signal(signal.SIGINT, _handle_sigint)
+    STOP_EVENT.clear()
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _handle_sigint)
+        signal.signal(signal.SIGTERM, _handle_sigint)
 
-    ml_engine = LiveMLEngine()
-    state = StateStore(db_path=db_path)
-    c2_tracker = C2BeaconTracker(min_hits=6, max_jitter_sec=1.5)
-    flood_tracker = FloodTracker(window_sec=5.0, syn_threshold=80, udp_threshold=120)
-    brute_tracker = BruteForceTracker(window_sec=30.0, threshold=12)
-    lateral_tracker = LateralMovementTracker(window_sec=60.0, host_threshold=4)
-    cfg = load_config()
-    dhcp_monitor = DHCPMonitor(
-        starvation_window=10.0,
-        starvation_threshold=15,
-        trusted_servers=set(cfg.get("trusted_dhcp_servers", [])),
+    daemon = NetSentinelDaemon(
+        interface=interface,
+        window_sec=window_sec,
+        slow_window_sec=slow_window_sec,
+        log_path=log_path,
+        cef_path=cef_path,
+        db_path=db_path,
+        port_threshold=port_threshold,
+        auto_block=auto_block,
+        syslog_host=syslog_host,
+        syslog_port=syslog_port,
+        stop_event=STOP_EVENT,
+        start_workers=True,
     )
-    ips = ActiveDefenseIPS(enabled=auto_block)
-    recorder = PacketFlightRecorder(max_packets=300, evidence_dir="logs/evidence")
-    siem = SIEMExporter(cef_log_path=cef_path, syslog_host=syslog_host, syslog_port=syslog_port)
-    killchain_tracker = AgentKillChainTracker(window_sec=120.0, min_stages=3)
-    dist_tracker = DistributedAttackTracker(window_sec=15.0, min_sources=5, min_total_pkts=50)
-    flow_table = FlowTable(max_flows=5000)
-
-    arp_table = {}
-    ip_macs = {}
-    ip_ttls = {}
-    alert_cooldown = {}
-
-    win_ports = defaultdict(set)
-    win_pkts = defaultdict(int)
-    win_bytes = defaultdict(int)
-    win_syn = defaultdict(int)
-    win_fin = defaultdict(int)
-    win_xmas = defaultdict(int)
-    db_buffer = []
-    last_tick = time.time()
-    alert_queue: queue.Queue = queue.Queue(maxsize=500)
-    dropped_alerts = 0
-
-    def _alert_worker():
-        while not (STOP_EVENT.is_set() and alert_queue.empty()):
-            try:
-                item = alert_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            try:
-                src_ip, severity, mitre, reason, action, mac, ttl_val, os_override, dump_pcap = item
-                evidence_pcap = recorder.dump_evidence(src_ip, mitre) if dump_pcap else None
-                alert = {
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "source": src_ip,
-                    "mac": mac,
-                    "vendor": resolve_vendor(mac),
-                    "os_guess": os_override or guess_os_from_ttl(ttl_val),
-                    "hostname": resolve_hostname(src_ip),
-                    "severity": severity,
-                    "mitre": mitre,
-                    "action": action,
-                    "reason": reason,
-                    "evidence_pcap": evidence_pcap,
-                }
-                print_alert_row(alert)
-                log_alert(log_path, alert)
-                siem.export(alert)
-                send_desktop_notification(f"NetSentinel [{severity} | {mitre}]", f"{src_ip}: {reason}")
-            except Exception as exc:
-                console.print(f"[red][!] Alert worker error (isolated): {exc}[/red]")
-            finally:
-                alert_queue.task_done()
-
-    worker_thread = threading.Thread(target=_alert_worker, daemon=True)
-    worker_thread.start()
-
-    ips_queue: queue.Queue = queue.Queue(maxsize=200)
-    ips_pending: set[str] = set()
-    ips_pending_lock = threading.Lock()
-
-    def _ips_worker():
-        while not (STOP_EVENT.is_set() and ips_queue.empty()):
-            try:
-                target_ip = ips_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            try:
-                _, msg = ips.block_ip(target_ip)
-                console.print(f"[cyan][*] Async IPS ({target_ip}): {msg}[/cyan]")
-            except Exception as exc:
-                console.print(f"[red][!] IPS worker error (isolated): {exc}[/red]")
-            finally:
-                with ips_pending_lock:
-                    ips_pending.discard(target_ip)
-                ips_queue.task_done()
-
-    ips_worker_thread = threading.Thread(target=_ips_worker, daemon=True)
-    ips_worker_thread.start()
-
-    def emit_alert(
-        src_ip: str,
-        severity: str,
-        mitre: str,
-        reason: str,
-        cooldown_key: str,
-        cooldown_sec: int = 30,
-        os_override: str | None = None,
-    ):
-        now_ts = time.time()
-        if now_ts < alert_cooldown.get(cooldown_key, 0):
-            return
-        if len(alert_cooldown) > 10000:
-            for _k, _exp in list(alert_cooldown.items()):
-                if _exp <= now_ts:
-                    alert_cooldown.pop(_k, None)
-            if len(alert_cooldown) >= 10000:
-                for _k in list(alert_cooldown)[:2500]:
-                    alert_cooldown.pop(_k, None)
-        alert_cooldown[cooldown_key] = now_ts + cooldown_sec
-
-        action = "ALERT ONLY"
-        if auto_block and severity in ("HIGH", "CRITICAL") and mitre not in SPOOFABLE_MITRE:
-            with ips_pending_lock:
-                already_queued = src_ip in ips_pending
-                if not already_queued:
-                    ips_pending.add(src_ip)
-            if already_queued:
-                action = "BLOCK_PENDING (IPS)"
-            else:
-                try:
-                    ips_queue.put_nowait(src_ip)
-                    action = "BLOCK_QUEUED (IPS)"
-                except queue.Full:
-                    with ips_pending_lock:
-                        ips_pending.discard(src_ip)
-                    enqueue_ips_command("block", src_ip)
-                    action = "BLOCK_SPILLED_TO_DISK (IPS)"
-
-        mac = ip_macs.get(src_ip, "Unknown")
-        try:
-            alert_queue.put((
-                src_ip, severity, mitre, reason, action, mac,
-                ip_ttls.get(src_ip), os_override, severity in ("HIGH", "CRITICAL")
-            ), timeout=0.05)
-        except queue.Full:
-            nonlocal dropped_alerts
-            dropped_alerts += 1
-            console.print(f"[yellow][!] Alert queue overflow (dropped={dropped_alerts})[/yellow]")
-
-        if mitre != "KILL-CHAIN":
-            is_chain, chain_reason = killchain_tracker.record_alert(src_ip, mitre, now_ts)
-            if is_chain:
-                emit_alert(src_ip, "CRITICAL", "KILL-CHAIN", chain_reason, cooldown_key=f"kc:{src_ip}", cooldown_sec=60)
-
-    def on_packet(pkt):
-        nonlocal last_tick
-        now_ts = time.time()
-        recorder.record(pkt)
-
-        # 1. Instant ARP Spoofing / MITM Check (T1557.002)
-        if pkt.haslayer(ARP) and pkt[ARP].op == 2:
-            src_ip = pkt[ARP].psrc
-            src_mac = pkt[ARP].hwsrc
-            _cap_map(ip_macs); ip_macs[src_ip] = src_mac
-            if src_ip in arp_table and arp_table[src_ip] != src_mac:
-                emit_alert(
-                    src_ip,
-                    "CRITICAL",
-                    "T1557.002",
-                    f"ARP Spoofing / MITM: {src_ip} changed MAC {arp_table[src_ip]} -> {src_mac}",
-                    cooldown_key=f"arp:{src_ip}",
-                    cooldown_sec=15,
-                    os_override="N/A (Layer 2)",
-                )
-            _cap_map(arp_table)
-            arp_table[src_ip] = src_mac
-
-        # 2. Instant Rogue DHCP / DHCP Starvation Check (T1557)
-        if pkt.haslayer(DHCP) and pkt.haslayer(Ether):
-            src_mac = pkt[Ether].src
-            src_ip = pkt[IP].src if pkt.haslayer(IP) else "0.0.0.0"
-            _cap_map(ip_macs); ip_macs[src_ip] = src_mac
-            for opt in pkt[DHCP].options:
-                if isinstance(opt, tuple) and opt[0] == "message-type":
-                    msg_type = opt[1]
-                    if msg_type == 1:
-                        is_starv, reason = dhcp_monitor.record_discover(now_ts)
-                        if is_starv:
-                            emit_alert(src_ip, "CRITICAL", "T1557", reason, cooldown_key="dhcp:starv", cooldown_sec=20, os_override="N/A (DHCP)")
-                    elif msg_type in (2, 5):
-                        is_rogue, reason = dhcp_monitor.record_server_reply(src_mac, src_ip)
-                        if is_rogue:
-                            emit_alert(src_ip, "CRITICAL", "T1557", reason, cooldown_key=f"dhcp:rogue:{src_mac}", cooldown_sec=30, os_override="N/A (DHCP)")
-                    break
-
-        # 3. Instant ICMP Tunneling Check (T1095)
-        if pkt.haslayer(IP) and pkt.haslayer(ICMP) and pkt.haslayer(Raw):
-            if pkt[ICMP].type == 8:
-                src_ip = pkt[IP].src
-                _cap_map(ip_ttls); ip_ttls[src_ip] = int(pkt[IP].ttl)
-                if pkt.haslayer(Ether):
-                    _cap_map(ip_macs); ip_macs[src_ip] = pkt[Ether].src
-                is_icmp_tun, reason = detect_icmp_tunneling(bytes(pkt[Raw].load))
-                if is_icmp_tun:
-                    emit_alert(src_ip, "CRITICAL", "T1095", reason, cooldown_key=f"icmp:{src_ip}", cooldown_sec=15)
-
-        # 4. Instant DNS Tunneling Check (T1071.004)
-        if pkt.haslayer(IP) and pkt.haslayer(DNS) and pkt.haslayer(DNSQR):
-            src_ip = pkt[IP].src
-            _cap_map(ip_ttls); ip_ttls[src_ip] = int(pkt[IP].ttl)
-            if pkt.haslayer(Ether):
-                _cap_map(ip_macs); ip_macs[src_ip] = pkt[Ether].src
-            try:
-                qname = pkt[DNSQR].qname.decode("utf-8", errors="ignore")
-                is_tunnel, reason = detect_dns_tunneling(qname)
-                if is_tunnel:
-                    emit_alert(src_ip, "CRITICAL", "T1071.004", reason, cooldown_key=f"dns:{src_ip}", cooldown_sec=10)
-            except Exception:
-                pass
-
-        # 5. Instant UDP Flood Check (T1498)
-        if pkt.haslayer(IP) and pkt.haslayer(UDP):
-            src_ip = pkt[IP].src
-            dport = int(pkt[UDP].dport)
-            _cap_map(ip_ttls); ip_ttls[src_ip] = int(pkt[IP].ttl)
-            if pkt.haslayer(Ether):
-                _cap_map(ip_macs); ip_macs[src_ip] = pkt[Ether].src
-            is_uflood, reason = flood_tracker.record_and_check(src_ip, "UDP", dport, now_ts)
-            if is_uflood:
-                emit_alert(src_ip, "CRITICAL", "T1498", reason, cooldown_key=f"uflood:{src_ip}:{dport}", cooldown_sec=20)
-
-        # 6. Instant TCP Scan (T1046), SYN Flood (T1498), Brute-Force (T1110), Lateral Movement (T1021), C2 (T1071)
-        if pkt.haslayer(IP) and pkt.haslayer(TCP):
-            src_ip = pkt[IP].src
-            dst_ip = pkt[IP].dst
-            _cap_map(ip_ttls); ip_ttls[src_ip] = int(pkt[IP].ttl)
-            if pkt.haslayer(Ether):
-                _cap_map(ip_macs); ip_macs[src_ip] = pkt[Ether].src
-
-            sport = int(pkt[TCP].sport)
-            dport = int(pkt[TCP].dport)
-            flags = int(pkt[TCP].flags)
-            tcp_payload = bytes(pkt[Raw].load) if pkt.haslayer(Raw) else b""
-            _, flow_alerts = flow_table.update(src_ip, dst_ip, sport, dport, "TCP", len(pkt), now_ts, tcp_payload)
-            for sev, mitre_code, reason in flow_alerts:
-                emit_alert(src_ip, sev, mitre_code, reason, cooldown_key=f"flow:{src_ip}:{dst_ip}:{mitre_code}", cooldown_sec=60)
-
-            win_ports[src_ip].add(dport)
-            win_pkts[src_ip] += 1
-            win_bytes[src_ip] += len(pkt)
-            if (flags & 0x12) == 0x02 or flags in (0x00, 0x01, 0x29):
-                db_buffer.append((now_ts, src_ip, dport))
-
-            if (flags & 0x12) == 0x02:
-                win_syn[src_ip] += 1
-
-                is_dist, dist_reason = dist_tracker.record_and_check(src_ip, dport, now_ts)
-                if is_dist:
-                    emit_alert(src_ip, "CRITICAL", "T1498", dist_reason, cooldown_key=f"dist:{dport}", cooldown_sec=30)
-
-                is_sflood, sf_reason = flood_tracker.record_and_check(src_ip, "SYN", dport, now_ts)
-                if is_sflood:
-                    emit_alert(src_ip, "CRITICAL", "T1498", sf_reason, cooldown_key=f"sflood:{src_ip}:{dport}", cooldown_sec=20)
-
-                is_brute, bf_reason = brute_tracker.record_and_check(src_ip, dport, now_ts)
-                if is_brute:
-                    emit_alert(src_ip, "HIGH", "T1110", bf_reason, cooldown_key=f"brute:{src_ip}:{dport}", cooldown_sec=30)
-
-                is_lat, lat_reason = lateral_tracker.record_and_check(src_ip, dst_ip, dport, now_ts)
-                if is_lat:
-                    emit_alert(src_ip, "CRITICAL", "T1021", lat_reason, cooldown_key=f"lat:{src_ip}:{dport}", cooldown_sec=30)
-
-                is_beacon, b_reason = c2_tracker.record_and_check(src_ip, dst_ip, now_ts)
-                if is_beacon:
-                    emit_alert(src_ip, "HIGH", "T1071", b_reason, cooldown_key=f"c2:{src_ip}:{dst_ip}", cooldown_sec=60)
-
-            elif flags == 0x01:
-                win_fin[src_ip] += 1
-            elif flags == 0x29:
-                win_xmas[src_ip] += 1
-
-            if len(win_ports[src_ip]) >= port_threshold and win_syn[src_ip] >= 5:
-                emit_alert(
-                    src_ip,
-                    "HIGH",
-                    "T1046",
-                    f"Instant Port Scan ({len(win_ports[src_ip])} unique ports; SYN={win_syn[src_ip]})",
-                    cooldown_key=f"scan:{src_ip}",
-                    cooldown_sec=20,
-                )
-            elif win_fin[src_ip] >= 5:
-                emit_alert(
-                    src_ip,
-                    "HIGH",
-                    "T1046",
-                    f"Instant Stealth FIN scan ({win_fin[src_ip]} FIN packets)",
-                    cooldown_key=f"fin:{src_ip}",
-                    cooldown_sec=20,
-                )
-            elif win_xmas[src_ip] >= 5:
-                emit_alert(
-                    src_ip,
-                    "HIGH",
-                    "T1046",
-                    f"Instant Stealth Xmas scan ({win_xmas[src_ip]} Xmas packets)",
-                    cooldown_key=f"xmas:{src_ip}",
-                    cooldown_sec=20,
-                )
-
-        # 7. Periodic Tick (SQLite Slow-Scan + Calibrated ML with XAI)
-        if now_ts - last_tick >= window_sec:
-            last_tick = now_ts
-            state.record_events(db_buffer)
-            db_buffer.clear()
-            state.prune_old(max_age_sec=3600)
-            for target, msg in drain_ips_commands(ips):
-                console.print(f"[cyan][*] Web IPS command ({target}): {msg}[/cyan]")
-            for unblocked in ips.expire_blocks(now_ts):
-                console.print(f"[dim][*] IPS TTL expired: automatically unblocked {unblocked}[/dim]")
-
-            for src_ip, ports in list(win_ports.items()):
-                pkt_count = win_pkts[src_ip]
-                avg_size = win_bytes[src_ip] / pkt_count if pkt_count else 0.0
-                stealth_count = win_fin[src_ip] + win_xmas[src_ip]
-
-                if len(ports) <= 2 and win_syn[src_ip] <= 3 and stealth_count == 0:
-                    continue
-
-                is_ml_anomaly, ml_score, xai = ml_engine.score_host(
-                    pkt_count=pkt_count,
-                    unique_ports=len(ports),
-                    syn_count=win_syn[src_ip],
-                    stealth_count=stealth_count,
-                    avg_pkt_size=avg_size,
-                )
-                if is_ml_anomaly and len(ports) < port_threshold:
-                    emit_alert(
-                        src_ip,
-                        "MEDIUM",
-                        "T1595",
-                        f"ML Anomaly (score={ml_score}) | Why: {xai}",
-                        cooldown_key=f"ml:{src_ip}",
-                        cooldown_sec=45,
-                    )
-
-            for src_ip, unique_ports in state.get_slow_scanners(window_sec=slow_window_sec, port_threshold=port_threshold):
-                emit_alert(
-                    src_ip,
-                    "HIGH",
-                    "T1595.001",
-                    f"Low-and-Slow scan detected ({unique_ports} unique ports in {slow_window_sec // 60}m window)",
-                    cooldown_key=f"slow:{src_ip}",
-                    cooldown_sec=120,
-                )
-
-            win_ports.clear()
-            win_pkts.clear()
-            win_bytes.clear()
-            win_syn.clear()
-            win_fin.clear()
-            win_xmas.clear()
 
     mode_str = "[bold red]IPS ACTIVE (Auto-Block ON)[/bold red]" if auto_block else "[bold green]IDS (Monitor Only)[/bold green]"
     console.print(f"[bold green][*] NetSentinel v{__version__} started[/bold green] | Interface: {interface} | Mode: {mode_str} | Forensics + SIEM CEF Active")
-    console.print(f"[*] Whitelisted IPs: {', '.join(sorted(ips.whitelist))}")
+    console.print(f"[*] Whitelisted IPs: {', '.join(sorted(daemon.ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} | CEF: {cef_path} (Press Ctrl+C to stop)")
 
-    while not STOP_EVENT.is_set():
-        sniff(iface=interface, prn=on_packet, store=False, timeout=2, stop_filter=lambda _: STOP_EVENT.is_set())
-    if db_buffer:
-        state.record_events(db_buffer)
-        db_buffer.clear()
-    STOP_EVENT.set()
-    ips_worker_thread.join(timeout=5)
-    worker_thread.join(timeout=5)
-    if hasattr(state, "close"):
-        state.close()
+    try:
+        while not STOP_EVENT.is_set():
+            sniff(
+                iface=interface,
+                prn=daemon.on_packet,
+                store=False,
+                timeout=2,
+                stop_filter=lambda _: STOP_EVENT.is_set(),
+            )
+    finally:
+        daemon.shutdown(timeout=5.0)
 
 
 def main():
     parser = argparse.ArgumentParser(description=f"NetSentinel v{__version__} Real-Time Streaming IDS/IPS + Forensics + SIEM CEF")
     parser.add_argument("-i", "--interface", default="en0", help="Network interface (default: en0)")
-    parser.add_argument("--window", type=int, default=10, help="ML/SQLite tick interval in seconds")
+    parser.add_argument("--window", type=int, default=DEFAULT_WINDOW_SEC, help="ML/SQLite tick & calibration slice interval in seconds")
     parser.add_argument("--slow-window", type=int, default=900, help="Slow-scan memory window in seconds")
     parser.add_argument("--log", default="logs/alerts.jsonl", help="JSONL alert log path")
     parser.add_argument("--cef-log", default="logs/alerts.cef", help="SIEM CEF log path")
@@ -572,8 +908,8 @@ def main():
         console.print(f"[bold cyan][*] {ActiveDefenseIPS.flush_all_blocks()}[/bold cyan]")
         return
 
-    if args.calibrate:
-        run_calibration(args.interface, args.calibrate)
+    if args.calibrate is not None:
+        run_calibration(args.interface, args.calibrate, slice_sec=args.window)
         return
 
     run_daemon(
