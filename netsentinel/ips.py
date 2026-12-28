@@ -110,7 +110,7 @@ class ActiveDefenseIPS:
             logger.warning("Firewall initialization failed (%s): %s", self.system, exc)
 
     def _build_whitelist(self) -> set[str]:
-        wl = {"127.0.0.1", "::1", "0.0.0.0"}
+        wl = {"127.0.0.1", "::1", "0.0.0.0"}  # nosec B104
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:

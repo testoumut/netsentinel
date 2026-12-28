@@ -578,7 +578,7 @@ class NetSentinelDaemon:
         # 2. Instant Rogue DHCP / DHCP Starvation Check (T1557)
         if pkt.haslayer(DHCP) and pkt.haslayer(Ether):
             src_mac = pkt[Ether].src
-            src_ip = pkt[IP].src if pkt.haslayer(IP) else "0.0.0.0"
+            src_ip = pkt[IP].src if pkt.haslayer(IP) else "0.0.0.0"  # nosec B104
             _cap_map(self.ip_macs)
             self.ip_macs[src_ip] = src_mac
             for opt in pkt[DHCP].options:
