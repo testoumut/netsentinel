@@ -9,7 +9,7 @@ and Web SOC alert log — without requiring Python/Scapy live packet capture or 
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
@@ -249,10 +249,13 @@ class SuricataEveIngestor:
         )
 
         self._alert_cooldown: dict[str, float] = {}
-        self.emitted_alerts: list[dict[str, Any]] = []
+        self.emitted_alerts: deque[dict[str, Any]] = deque(maxlen=5000)
         self.lines_read = 0
         self.events_parsed = 0
         self.malformed_lines = 0
+        self.events_by_type: Counter[str] = Counter()
+        self.ioc_hits = 0
+        self.custom_rule_hits = 0
         if self.write_logs:
             self._persist_hybrid_status()
 
@@ -287,9 +290,6 @@ class SuricataEveIngestor:
             os.replace(tmp_path, status_path)
         except OSError:
             pass
-        self.events_by_type: Counter[str] = Counter()
-        self.ioc_hits = 0
-        self.custom_rule_hits = 0
 
     def _emit_alert(
         self,

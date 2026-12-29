@@ -134,12 +134,16 @@ class FloodTracker:
         self.window_sec = window_sec
         self.syn_threshold = syn_threshold
         self.udp_threshold = udp_threshold
-        self.events: dict[tuple[str, str, int], deque[float]] = defaultdict(deque)
+        self._max_qlen = min(max(int(syn_threshold), int(udp_threshold), 256) + 16, 4096)
+        self.events: dict[tuple[str, str, int], deque[float]] = {}
 
     def record_and_check(self, src_ip: str, proto: str, dport: int, ts: float) -> tuple[bool, str]:
         key = (src_ip, proto, dport)
         _cap_dict(self.events)
-        q = self.events[key]
+        q = self.events.get(key)
+        if q is None:
+            q = deque(maxlen=self._max_qlen)
+            self.events[key] = q
         q.append(ts)
 
         cutoff = ts - self.window_sec
@@ -162,7 +166,8 @@ class BruteForceTracker:
     def __init__(self, window_sec: float = 30.0, threshold: int = 12):
         self.window_sec = window_sec
         self.threshold = threshold
-        self.events: dict[tuple[str, int], deque[float]] = defaultdict(deque)
+        self._max_qlen = min(max(int(threshold), 64) + 16, 2048)
+        self.events: dict[tuple[str, int], deque[float]] = {}
 
     def record_and_check(self, src_ip: str, dport: int, ts: float) -> tuple[bool, str]:
         if dport not in self.AUTH_PORTS:
@@ -170,7 +175,10 @@ class BruteForceTracker:
 
         key = (src_ip, dport)
         _cap_dict(self.events)
-        q = self.events[key]
+        q = self.events.get(key)
+        if q is None:
+            q = deque(maxlen=self._max_qlen)
+            self.events[key] = q
         q.append(ts)
 
         cutoff = ts - self.window_sec

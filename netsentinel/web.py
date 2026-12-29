@@ -14,6 +14,7 @@ from netsentinel.reporting import (
     build_mitre_matrix,
     build_timeline,
 )
+from netsentinel.telemetry import ResourceMonitor
 
 
 def _allowed_hosts() -> list[str]:
@@ -33,6 +34,7 @@ ALERTS_PATH = os.environ.get("NETSENTINEL_ALERTS_PATH", "logs/alerts.jsonl")
 EVIDENCE_DIR = os.path.abspath(os.environ.get("NETSENTINEL_EVIDENCE_DIR", "logs/evidence"))
 ML_STATUS_PATH = os.environ.get("NETSENTINEL_ML_STATUS_PATH", "")
 API_TOKEN = os.environ.get("NETSENTINEL_API_KEY") or secrets.token_urlsafe(24)
+WEB_RESOURCE_MONITOR = ResourceMonitor()
 
 
 def require_auth(x_api_key: str | None) -> None:
@@ -153,6 +155,13 @@ def get_timeline(
 def get_ml_status(x_api_key: str | None = Header(default=None)):
     require_auth(x_api_key)
     return load_ml_status()
+
+
+@app.get("/api/system-health")
+def get_system_health(x_api_key: str | None = Header(default=None)):
+    """Authenticated operational resource snapshot for the Web SOC process."""
+    require_auth(x_api_key)
+    return WEB_RESOURCE_MONITOR.snapshot()
 
 
 @app.get("/api/report")

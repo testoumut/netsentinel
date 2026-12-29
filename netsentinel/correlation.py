@@ -75,12 +75,16 @@ class DistributedAttackTracker:
         self.window_sec = window_sec
         self.min_sources = min_sources
         self.min_total_pkts = min_total_pkts
-        self._target_hits: dict[tuple[str, int], deque[tuple[float, str]]] = defaultdict(deque)
+        self._max_qlen = max(int(min_total_pkts) + 32, 256)
+        self._target_hits: dict[tuple[str, int], deque[tuple[float, str]]] = {}
 
     def record_and_check(self, src_ip: str, dst_ip: str, dst_port: int, ts: float) -> tuple[bool, str]:
-        _cap_dict(self._target_hits)
+        _cap_dict(self._target_hits, max_keys=2000)
         key = (dst_ip, dst_port)
-        q = self._target_hits[key]
+        q = self._target_hits.get(key)
+        if q is None:
+            q = deque(maxlen=self._max_qlen)
+            self._target_hits[key] = q
         q.append((ts, src_ip))
 
         cutoff = ts - self.window_sec
@@ -101,9 +105,8 @@ class DistributedAttackTracker:
 class DistributedSlowScanTracker:
     """Detects coordinated low-and-slow multi-source port scans targeting a single destination host (T1595.001).
 
-    Guards against normal multi-client server traffic (e.g., 50 clients hitting ports 80/443) by requiring
-    high unique destination port diversity distributed across multiple distinct source IPs, and guards against
-    single-source scans + a few benign clients by requiring substantial port diversity excluding the top source.
+    Deduplicates repeated (src_ip, dst_port) probes in O(1) with strict per-target and global memory bounds,
+    guarding against normal multi-client server traffic (ports 80/443) and single-scanner + benign-client overlap.
     """
 
     def __init__(
@@ -113,14 +116,18 @@ class DistributedSlowScanTracker:
         min_unique_ports: int = 12,
         max_pkt_size: int = 120,
         cooldown_sec: float = 120.0,
+        max_targets: int = 1000,
+        max_entries_per_target: int = 256,
     ):
         self.window_sec = window_sec
         self.min_sources = min_sources
         self.min_unique_ports = min_unique_ports
         self.max_pkt_size = max_pkt_size
         self.cooldown_sec = cooldown_sec
-        # dst_ip -> bounded deque of (ts, src_ip, dst_port)
-        self._probes: dict[str, deque[tuple[float, str, int]]] = defaultdict(lambda: deque(maxlen=2000))
+        self.max_targets = max_targets
+        self.max_entries_per_target = min(max(int(max_entries_per_target), int(min_unique_ports) * 2), 2048)
+        # dst_ip -> bounded dict of (src_ip, dst_port) -> last_seen_ts
+        self._probes: dict[str, dict[tuple[str, int], float]] = {}
         self._last_alert: dict[str, float] = {}
 
     def record_and_check(
@@ -134,23 +141,43 @@ class DistributedSlowScanTracker:
         if pkt_len > self.max_pkt_size:
             return False, ""
 
-        _cap_dict(self._probes)
-        q = self._probes[dst_ip]
-        q.append((ts, src_ip, dst_port))
-
-        cutoff = ts - self.window_sec
-        while q and q[0][0] < cutoff:
-            q.popleft()
-
         last_ts = self._last_alert.get(dst_ip)
         if last_ts is not None and (ts - last_ts) < self.cooldown_sec:
             return False, ""
 
+        _cap_dict(self._probes, max_keys=self.max_targets)
+        entries = self._probes.get(dst_ip)
+        if entries is None:
+            entries = {}
+            self._probes[dst_ip] = entries
+
+        entries[(src_ip, dst_port)] = ts
+        cutoff = ts - self.window_sec
+
+        if len(entries) > self.max_entries_per_target:
+            stale = [k for k, t in entries.items() if t < cutoff]
+            for k in stale:
+                del entries[k]
+            if len(entries) > self.max_entries_per_target:
+                for k in list(entries.keys())[: max(1, len(entries) // 4)]:
+                    entries.pop(k, None)
+
+        # Fast-path O(1) reject before building port sets
+        if len(entries) < self.min_unique_ports:
+            return False, ""
+
         ports_by_src: dict[str, set[int]] = defaultdict(set)
         all_ports: set[int] = set()
-        for _, ev_src, ev_port in q:
-            ports_by_src[ev_src].add(ev_port)
-            all_ports.add(ev_port)
+        expired: list[tuple[str, int]] = []
+        for k, ev_ts in entries.items():
+            if ev_ts < cutoff:
+                expired.append(k)
+            else:
+                ev_src, ev_port = k
+                ports_by_src[ev_src].add(ev_port)
+                all_ports.add(ev_port)
+        for k in expired:
+            del entries[k]
 
         if len(ports_by_src) < self.min_sources or len(all_ports) < self.min_unique_ports:
             return False, ""
@@ -171,8 +198,9 @@ class DistributedSlowScanTracker:
             sample_srcs += ", ..."
         n_srcs = len(ports_by_src)
         n_ports = len(all_ports)
+        _cap_dict(self._last_alert, max_keys=self.max_targets)
         self._last_alert[dst_ip] = ts
-        q.clear()
+        entries.clear()
         return (
             True,
             f"Distributed Low-and-Slow Port Scan targeting {dst_ip} "

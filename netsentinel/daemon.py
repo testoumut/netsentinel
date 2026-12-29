@@ -9,7 +9,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from scapy.all import sniff, Ether, IP, TCP, UDP, ICMP, ARP, DNS, DNSQR, DHCP, Raw
 from rich.console import Console
@@ -43,6 +43,14 @@ from netsentinel.log_utils import (
     append_rotating_line,
 )
 from netsentinel.rules import CustomRuleEngine
+from netsentinel.telemetry import (
+    DEFAULT_CRASH_STATE_FILENAME,
+    DEFAULT_PACKET_QUEUE_MAXSIZE,
+    BoundedPacketQueue,
+    GracefulShutdownManager,
+    ResourceMonitor,
+    dump_emergency_state,
+)
 
 console = Console()
 
@@ -253,6 +261,7 @@ class NetSentinelDaemon:
         resolve_hostnames: bool = True,
         alert_queue_maxsize: int = 500,
         ips_queue_maxsize: int = 200,
+        packet_queue_maxsize: int = DEFAULT_PACKET_QUEUE_MAXSIZE,
         log_max_bytes: int = DEFAULT_MAX_LOG_BYTES,
         log_backup_count: int = DEFAULT_BACKUP_COUNT,
         flow_max_flows: int | None = None,
@@ -412,11 +421,14 @@ class NetSentinelDaemon:
         self.db_buffer: list[tuple[float, str, int]] = []
         self.last_tick: float | None = None
 
+        self.packet_queue = BoundedPacketQueue(maxsize=packet_queue_maxsize)
         self.alert_queue: queue.Queue = queue.Queue(maxsize=alert_queue_maxsize)
         self.dropped_alerts = 0
         self.spilled_ips_commands = 0
-        self.emitted_alerts: list[dict] = []
+        self.emitted_alerts: deque[dict] = deque(maxlen=5000)
         self._emitted_lock = threading.Lock()
+        self.resource_monitor = ResourceMonitor()
+        self.crash_state_path = os.path.join(os.path.dirname(self.log_path) or ".", DEFAULT_CRASH_STATE_FILENAME)
 
         self.ips_queue: queue.Queue = queue.Queue(maxsize=ips_queue_maxsize)
         self.ips_pending: set[str] = set()
@@ -1061,10 +1073,52 @@ class NetSentinelDaemon:
         if now_ts - self.last_tick >= self.window_sec:
             self.run_tick(now_ts=now_ts)
 
+    def enqueue_packet_bounded(self, pkt) -> bool:
+        """Bounded backpressure packet ingress queue (safely sheds excess load with drop counters)."""
+        return self.packet_queue.put_nowait_safe(pkt)
+
+    def health_snapshot(self) -> dict:
+        """Return operational resource, thread, queue depth, and drop telemetry."""
+        pq_stats = self.packet_queue.stats()
+        return self.resource_monitor.snapshot(
+            queues={
+                "packet_queue": pq_stats["size"],
+                "packet_queue_maxsize": pq_stats["maxsize"],
+                "alert_queue": self.alert_queue.qsize(),
+                "ips_queue": self.ips_queue.qsize(),
+            },
+            counters={
+                "dropped_packets": pq_stats["dropped_total"],
+                "dropped_alerts": self.dropped_alerts,
+                "spilled_ips_commands": self.spilled_ips_commands,
+                "active_flows": len(self.flow_table.flows),
+            },
+        )
+
+    def dump_crash_state(self, reason: str = "shutdown", exc: BaseException | None = None) -> str | None:
+        """Atomically persist diagnostic state (metrics, active IPS blocks, last 100 alert signatures)."""
+        with self._emitted_lock:
+            recent = list(self.emitted_alerts)[-100:]
+        return dump_emergency_state(
+            self.crash_state_path,
+            reason=reason,
+            metrics=self.health_snapshot(),
+            active_ips_blocks=self.ips.blocked_ips,
+            recent_alerts=recent,
+            exc=exc,
+        )
+
     def on_packet(self, pkt) -> None:
         self.process_packet(pkt)
 
-    def shutdown(self, timeout: float = 5.0) -> None:
+    def shutdown(
+        self,
+        timeout: float = 5.0,
+        *,
+        reason: str = "normal_shutdown",
+        dump_state: bool = False,
+        exc: BaseException | None = None,
+    ) -> None:
         if self._shutdown_done:
             return
         self._shutdown_done = True
@@ -1082,6 +1136,8 @@ class NetSentinelDaemon:
             if hasattr(self.state, "close"):
                 self.state.close()
             self._persist_ml_status()
+            if dump_state or exc is not None or reason.startswith("signal:SIGTERM"):
+                self.dump_crash_state(reason=reason, exc=exc)
 
 
 def run_daemon(
@@ -1102,9 +1158,8 @@ def run_daemon(
     rule_paths: list[str] | None = None,
 ) -> None:
     STOP_EVENT.clear()
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGINT, _handle_sigint)
-        signal.signal(signal.SIGTERM, _handle_sigint)
+    shutdown_mgr = GracefulShutdownManager(stop_event=STOP_EVENT)
+    shutdown_mgr.install()
 
     daemon = NetSentinelDaemon(
         interface=interface,
@@ -1133,6 +1188,7 @@ def run_daemon(
     console.print(f"[*] Whitelisted IPs: {', '.join(sorted(daemon.ips.whitelist))}")
     console.print(f"[*] State DB: {db_path} | Alerts: {log_path} | CEF: {cef_path} (Press Ctrl+C to stop)")
 
+    caught_exc: BaseException | None = None
     try:
         while not STOP_EVENT.is_set():
             sniff(
@@ -1142,8 +1198,18 @@ def run_daemon(
                 timeout=2,
                 stop_filter=lambda _: STOP_EVENT.is_set(),
             )
+    except Exception as exc:
+        caught_exc = exc
+        raise
     finally:
-        daemon.shutdown(timeout=5.0)
+        reason = "unhandled_exception" if caught_exc is not None else (shutdown_mgr.last_reason or "normal_shutdown")
+        daemon.shutdown(
+            timeout=5.0,
+            reason=reason,
+            dump_state=(caught_exc is not None or reason.startswith("signal:SIGTERM")),
+            exc=caught_exc,
+        )
+        shutdown_mgr.run_cleanup(reason=reason)
 
 
 def main():
