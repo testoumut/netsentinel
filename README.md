@@ -1,6 +1,6 @@
 # NetSentinel
 
-**NetSentinel** (`v0.8.0`) is a locally-hosted, real-time Network Detection & Response (NDR) and Active Defense (IPS) engine built in Python. It runs either **standalone** (Scapy packet capture / rootless PCAP replay) or in **10 Gbps+ Hybrid Sensor Mode** ingesting Suricata `eve.json` streams (`~81k events/sec`), combining stateful/behavioral detection, local offline IOC threat intelligence, a safe declarative custom rule engine, a poisoning-resistant Dual-Signal Ensemble ML engine with FPR-constrained calibration & PSI/KS concept drift detection, MITRE ATT&CK kill-chain correlation, validated policy profiles, rotating SIEM CEF/Syslog export, thread-safe IPS blocking, and an authenticated Web SOC console.
+**NetSentinel** (`v0.9.0`) is a locally-hosted, real-time Network Detection & Response (NDR) and Active Defense (IPS) engine built in Python. It runs **standalone** (Scapy packet capture / rootless PCAP replay), inside a **one-command non-root Docker Lab**, or in **10 Gbps+ Hybrid Sensor Mode** ingesting Suricata `eve.json` streams (`~81k events/sec`), combining stateful/behavioral detection, local offline IOC threat intelligence, a safe declarative custom rule engine, a poisoning-resistant Dual-Signal Ensemble ML engine with FPR-constrained calibration & PSI/KS concept drift detection, MITRE ATT&CK kill-chain correlation, validated policy profiles, rotating SIEM CEF/Syslog export, Markdown/JSON Incident Report generation, thread-safe IPS blocking, and a 100% offline Web SOC console.
 
 > **Research Note:** For a leakage-free 10-seed empirical analysis of calibration poisoning (`0%`–`35%`), adaptive mimicry, unseen attack generalization, and PSI/KS concept drift recovery, read [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md) (reproducible via `./venv/bin/python benchmarks/research_eval.py --seeds 10`).
 
@@ -11,7 +11,18 @@ python3 -m venv venv
 ./venv/bin/pip install -e ".[dev]"
 ```
 
-### 1. 1-Second Suricata `eve.json` Hybrid Mode (10 Gbps+ Sensor Architecture)
+### 1. One-Command Docker Lab & Suricata Sidecar (Zero `sudo` / Non-Root)
+
+```bash
+# Pre-populated Rootless Demo Lab + Web SOC Console (http://127.0.0.1:8000)
+# Check container stdout for the auto-generated X-API-Key (or pass NETSENTINEL_API_KEY)
+docker compose up
+
+# 10 Gbps+ Suricata eve.json Sidecar (read-only Suricata log volume, zero NET_RAW cap)
+SURICATA_LOG_DIR=/var/log/suricata docker compose --profile sidecar up
+```
+
+### 2. 1-Second Suricata `eve.json` Hybrid Mode (10 Gbps+ Sensor Architecture)
 
 Decouple capture from Python by feeding Suricata `eve.json` (`alert`, `dns`, `flow`, `tls`, `http`) into NetSentinel's kill-chain correlator, local IOC matcher, declarative rules, SIEM CEF, and Web SOC:
 
@@ -29,14 +40,18 @@ Decouple capture from Python by feeding Suricata `eve.json` (`alert`, `dns`, `fl
   --rules sample_pcaps/sample_rules.json
 ```
 
-### 2. 30-Second Rootless PCAP Demo (`--demo` / `--replay`)
+### 3. 30-Second Rootless PCAP Demo (`--demo` / `--replay`) & Incident Report Export
 
 ```bash
 # Instant CLI demo (generates & replays 5 adversarial PCAPs -> summary + JSONL/CEF/SQLite, dry-run IPS)
 ./venv/bin/python -m netsentinel.replay --demo
 
-# Interactive Demo + Web SOC Console (open http://127.0.0.1:8000)
+# Interactive Demo + Upgraded Offline Web SOC Console (open http://127.0.0.1:8000)
 ./venv/bin/python -m netsentinel.run --demo --replay-speed 2.0
+
+# Export sanitized Markdown or SIEM-ready JSON Incident Report from JSONL/SQLite alerts
+./venv/bin/python -m netsentinel.reporting --alerts logs/alerts.jsonl --format md --out incident_report.md
+./venv/bin/python -m netsentinel.reporting --alerts logs/alerts.jsonl --format json --out incident_report.json
 
 # Replay any custom PCAP with a chosen policy profile, IOC feed, and custom rules
 ./venv/bin/python -m netsentinel.daemon \
@@ -61,7 +76,9 @@ Decouple capture from Python by feeding Suricata `eve.json` (`alert`, `dns`, `fl
   - Multi-Stage Kill-Chain Correlation (`KILL-CHAIN`) across Scapy, Suricata, IOC, and Custom Rule alerts
 - **Validated Policy Profiles (`netsentinel/config.py`):** Built-in `--profile balanced|strict|lab` plus external JSON/YAML overrides via `--config` (including `ml_fpr_budget`, `ml_ensemble_weight`, and PSI/KS drift thresholds).
 - **Dual-Signal Ensemble ML, FPR Calibration & Concept Drift (`netsentinel/ml_engine.py`, `netsentinel/drift.py`):** Fuses `RobustScaler` + `IsolationForest` with Anscombe-stabilized Median/MAD statistical scores, finite-sample Neyman-Pearson FPR-constrained thresholding (`alpha = 0.05` / `0.02`), Modified Z-score XAI (`Baseline deviation: syn_ratio (+12.1σ)`), and pure-NumPy window-level PSI + Bonferroni-gated two-sample KS drift advisories (`MEDIUM | DRIFT`, never auto-blocked).
-- **Production-Safe Active Defense (IPS) & Web SOC:** `pfctl` (macOS `netsentinel` anchor) / `iptables` (Linux `NETSENTINEL` chain), TTL auto-unblock, Circuit Breaker, spoofable-MITRE guard, locked crash-safe disk spillover, rotating JSONL/CEF logs (`10 MiB x 5`), bounded tail reads (`tail_jsonl`), and `X-API-Key` authenticated Web SOC (`http://127.0.0.1:8000`).
+- **Upgraded 100% Offline Web SOC Showcase (`netsentinel/web.py`):** Self-contained dark SOC console (zero CDN, zero Node/npm build, XSS-safe DOM rendering) with KPI strip, live ML/Policy & Concept Drift health badge (`STABLE`/`MODERATE_DRIFT`/`SEVERE_DRIFT`), interactive inline SVG severity time-series chart (`/api/timeline`), click-to-filter MITRE ATT&CK coverage matrix (`/api/mitre-matrix`), authenticated 1-click Markdown/JSON report downloads (`/api/report`), and daemon-authority IPS controls.
+- **Incident Report Exporter (`netsentinel/reporting.py`):** CLI (`netsentinel-report`) and API exporter reading JSONL/SQLite alerts into sanitized Markdown or structured JSON reports with executive summaries, ATT&CK tactic breakdowns, chronological source/kill-chain timelines, ML/drift telemetry, and technique-specific containment guidance.
+- **Production-Safe Active Defense (IPS) & Hardened Docker Deployment:** `pfctl` (macOS `netsentinel` anchor) / `iptables` (Linux `NETSENTINEL` chain), TTL auto-unblock, Circuit Breaker, spoofable-MITRE guard, locked crash-safe disk spillover, rotating JSONL/CEF logs (`10 MiB x 5`), bounded tail reads (`tail_jsonl`), and a multi-stage non-root `Dockerfile` (`USER netsentinel`, `cap_drop: ALL`, `/healthz`).
 
 ## Local IOC Feed & Custom Rule Examples
 
@@ -105,7 +122,7 @@ sudo ./venv/bin/python -m netsentinel.run -i en0 \
   --ioc-feed sample_pcaps/sample_iocs.json \
   --rules sample_pcaps/sample_rules.json
 
-# 3. Full 71-test verification suite (rootless)
+# 3. Full 77-test verification suite (rootless)
 ./venv/bin/pytest -v
 ./venv/bin/python -m py_compile netsentinel/*.py benchmarks/*.py tests/*.py sample_pcaps/*.py
 ./venv/bin/python benchmarks/stress_test.py

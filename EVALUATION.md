@@ -1,6 +1,13 @@
-# NetSentinel v0.8.0 Evaluation, Red-Team & Research Benchmark Report
+# NetSentinel v0.9.0 Evaluation, Red-Team & Research Benchmark Report
 
-All metrics below are directly measured on the `v0.8.0` codebase (`71/71` passing tests in `pytest -v`, Python 3.12, macOS/Darwin). For full mathematical derivations, threat-model definitions, figures, and limitations, see [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md).
+All metrics below are directly measured on the `v0.9.0` codebase (`77/77` passing tests in `pytest -v`, Python 3.12, macOS/Darwin). For full mathematical derivations, threat-model definitions, figures, and limitations, see [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md).
+
+## 0. `v0.9.0` Web SOC, Incident Reporting & Hardened Docker Verification (`tests/test_v090_soc_reporting_docker.py`)
+- **Incident Report Exporter (`netsentinel/reporting.py`):** Verified end-to-end on rootless `--demo` alerts (`18` alerts, `8` MITRE techniques) generating sanitized Markdown in **`28.0 ms`** and structured JSON in **`28.1 ms`** (CLI subprocess roundtrip), with strict Markdown link/HTML/table-break neutralization and malformed-JSONL/SQLite tolerance.
+- **Upgraded Offline Web SOC (`netsentinel/web.py`):** All new `/api/mitre-matrix`, `/api/timeline`, `/api/ml-status`, and `/api/report?format=markdown|json` endpoints enforce `X-API-Key` authentication (`401` when missing/invalid); `/healthz` returns minimal liveness status without secrets; UI is verified 100% offline (zero external CDN tags), XSS-safe (zero `innerHTML`/`outerHTML`/`document.write`), and uses authenticated `fetch()` + Blob downloads (zero `?token=` query leaks).
+- **Non-Root Docker Lab & Sidecar (`Dockerfile`, `docker-compose.yml`):** Multi-stage Python `3.12-slim` image running as non-root `USER netsentinel` with `/healthz` `HEALTHCHECK`, `cap_drop: ALL`, `no-new-privileges:true`, loopback-only host bind (`127.0.0.1:8000:8000`), and zero hardcoded secrets. *(Structurally validated in `pytest`; Docker daemon not installed in local macOS test host.)*
+
+---
 
 ## 1. Leakage-Free 10-Seed ML Robustness, FPR Calibration & Concept Drift (`benchmarks/research_eval.py`)
 
@@ -83,7 +90,7 @@ Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remain
 
 ## 5. Core Engine Throughput & Concurrency Stress (`benchmarks/stress_test.py`)
 
-- **Core Multi-Detector Engine Throughput (`v0.8.0`):** `50,000` events in `1.04 s` (**`48,165 events/sec`**), peak traced RAM **`11.10 MB`** (`current: 11.06 MB`) — zero hot-path overhead from `v0.8.0` ML/drift (drift runs strictly on periodic aggregated windows, never per packet).
+- **Core Multi-Detector Engine Throughput (`v0.9.0`):** `50,000` events in `1.06 s` (**`47,243 events/sec`**), peak traced RAM **`11.10 MB`** (`current: 11.06 MB`) — zero hot-path overhead from `v0.8.0` ML/drift or `v0.9.0` reporting/Web SOC telemetry.
 - **Concurrency & Crash Resilience:** Simultaneous queue saturation + disk spillover, 6-writer vs 3-drainer IPS command race + mid-drain crash recovery, real `SIGTERM`/`SIGINT` subprocess drain, and 15,000-flow `FlowTable` churn all verified via `pytest`.
 
 ---
@@ -100,10 +107,11 @@ Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remain
   --ioc-feed sample_pcaps/sample_iocs.json \
   --rules sample_pcaps/sample_rules.json
 
-# 30-second rootless PCAP demo
+# 30-second rootless PCAP demo + Markdown/JSON Incident Report export
 ./venv/bin/python -m netsentinel.replay --demo
+./venv/bin/python -m netsentinel.reporting --alerts logs/replay/alerts.jsonl --format md --out incident_report.md
 
-# Full automated test suite (71 tests, rootless)
+# Full automated test suite (77 tests, rootless)
 ./venv/bin/pytest -v
 
 # Core engine throughput & memory stress test
