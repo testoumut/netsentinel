@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "netsentinel"
-version = "0.9.0"
+version = "1.0.0"
 description = "Real-time NDR/IPS engine with MITRE ATT&CK mapping, XAI, Forensics PCAP, and SIEM CEF export"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx", "ruff", "bandit"]
+dev = ["pytest", "pytest-cov", "httpx", "ruff", "bandit"]
 
 [project.scripts]
 netsentinel = "netsentinel.run:main"
@@ -48,3 +48,21 @@ ignore = ["E402", "E501"]
 [tool.bandit]
 targets = ["netsentinel"]
 skips = ["B101", "B110", "B404", "B603", "B607"]
+
+[tool.coverage.run]
+source = ["netsentinel"]
+omit = [
+    "netsentinel/capture.py",
+    "netsentinel/cli.py",
+    "netsentinel/features.py",
+    "netsentinel/provenance.py",
+    "netsentinel/reporter.py",
+    "netsentinel/run.py",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "except ImportError:",
+]

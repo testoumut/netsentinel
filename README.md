@@ -1,8 +1,8 @@
 # NetSentinel
 
-**NetSentinel** (`v0.9.0`) is a locally-hosted, real-time Network Detection & Response (NDR) and Active Defense (IPS) engine built in Python. It runs **standalone** (Scapy packet capture / rootless PCAP replay), inside a **one-command non-root Docker Lab**, or in **10 Gbps+ Hybrid Sensor Mode** ingesting Suricata `eve.json` streams (`~81k events/sec`), combining stateful/behavioral detection, local offline IOC threat intelligence, a safe declarative custom rule engine, a poisoning-resistant Dual-Signal Ensemble ML engine with FPR-constrained calibration & PSI/KS concept drift detection, MITRE ATT&CK kill-chain correlation, validated policy profiles, rotating SIEM CEF/Syslog export, Markdown/JSON Incident Report generation, thread-safe IPS blocking, and a 100% offline Web SOC console.
+**NetSentinel** (`v1.0.0` Production Release) is a locally-hosted, real-time Network Detection & Response (NDR) and Active Defense (IPS) engine built in Python. It runs **standalone** (Scapy packet capture / rootless PCAP replay), inside a **one-command non-root Docker Lab**, or in **10 Gbps+ Hybrid Sensor Mode** ingesting Suricata `eve.json` streams (`~81k events/sec`), combining stateful/behavioral detection, local offline IOC threat intelligence, a safe declarative custom rule engine, a poisoning-resistant Dual-Signal Ensemble ML engine with FPR-constrained calibration & PSI/KS concept drift detection, MITRE ATT&CK kill-chain correlation, validated policy profiles, operational telemetry & crash-state recovery, rotating SIEM CEF/Syslog export, Markdown/JSON Incident Report generation, thread-safe IPS blocking, and a 100% offline Web SOC console.
 
-> **Research Note:** For a leakage-free 10-seed empirical analysis of calibration poisoning (`0%`–`35%`), adaptive mimicry, unseen attack generalization, and PSI/KS concept drift recovery, read [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md) (reproducible via `./venv/bin/python benchmarks/research_eval.py --seeds 10`).
+> **Engineering & Research Documentation:** Read the system design in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), STRIDE analysis in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), and 10-seed leakage-free ML robustness study in [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md) (reproducible via `./venv/bin/python benchmarks/research_eval.py --seeds 10`).
 
 ## Quick Demos (No `sudo` Required)
 
@@ -78,6 +78,7 @@ Decouple capture from Python by feeding Suricata `eve.json` (`alert`, `dns`, `fl
 - **Dual-Signal Ensemble ML, FPR Calibration & Concept Drift (`netsentinel/ml_engine.py`, `netsentinel/drift.py`):** Fuses `RobustScaler` + `IsolationForest` with Anscombe-stabilized Median/MAD statistical scores, finite-sample Neyman-Pearson FPR-constrained thresholding (`alpha = 0.05` / `0.02`), Modified Z-score XAI (`Baseline deviation: syn_ratio (+12.1σ)`), and pure-NumPy window-level PSI + Bonferroni-gated two-sample KS drift advisories (`MEDIUM | DRIFT`, never auto-blocked).
 - **Upgraded 100% Offline Web SOC Showcase (`netsentinel/web.py`):** Self-contained dark SOC console (zero CDN, zero Node/npm build, XSS-safe DOM rendering) with KPI strip, live ML/Policy & Concept Drift health badge (`STABLE`/`MODERATE_DRIFT`/`SEVERE_DRIFT`), interactive inline SVG severity time-series chart (`/api/timeline`), click-to-filter MITRE ATT&CK coverage matrix (`/api/mitre-matrix`), authenticated 1-click Markdown/JSON report downloads (`/api/report`), and daemon-authority IPS controls.
 - **Incident Report Exporter (`netsentinel/reporting.py`):** CLI (`netsentinel-report`) and API exporter reading JSONL/SQLite alerts into sanitized Markdown or structured JSON reports with executive summaries, ATT&CK tactic breakdowns, chronological source/kill-chain timelines, ML/drift telemetry, and technique-specific containment guidance.
+- **Production Telemetry, Bounded Backpressure & Crash Recovery (`netsentinel/telemetry.py`):** `ResourceMonitor` (cross-platform RSS, `tracemalloc` heap, threads, CPU load, P50/P90/P99 latency), `BoundedPacketQueue(maxsize=10,000)` load shedding, `GracefulShutdownManager` (`SIGINT`/`SIGTERM`/`SIGHUP`), atomic `netsentinel_crash_state.json` panic/SIGTERM dumps, and verified 250k-event soak stability (`+0.74 MB` post-GC heap delta over `75.3s`).
 - **Production-Safe Active Defense (IPS) & Hardened Docker Deployment:** `pfctl` (macOS `netsentinel` anchor) / `iptables` (Linux `NETSENTINEL` chain), TTL auto-unblock, Circuit Breaker, spoofable-MITRE guard, locked crash-safe disk spillover, rotating JSONL/CEF logs (`10 MiB x 5`), bounded tail reads (`tail_jsonl`), and a multi-stage non-root `Dockerfile` (`USER netsentinel`, `cap_drop: ALL`, `/healthz`).
 
 ## Local IOC Feed & Custom Rule Examples
@@ -122,10 +123,11 @@ sudo ./venv/bin/python -m netsentinel.run -i en0 \
   --ioc-feed sample_pcaps/sample_iocs.json \
   --rules sample_pcaps/sample_rules.json
 
-# 3. Full 77-test verification suite (rootless)
+# 3. Full 84-test verification suite, stress & soak benchmarks (rootless)
 ./venv/bin/pytest -v
 ./venv/bin/python -m py_compile netsentinel/*.py benchmarks/*.py tests/*.py sample_pcaps/*.py
 ./venv/bin/python benchmarks/stress_test.py
+./venv/bin/python benchmarks/soak_test.py --events 250000 --duration 65
 ```
 
 ## Threat Model & Limitations
@@ -136,6 +138,8 @@ sudo ./venv/bin/python -m netsentinel.run -i en0 \
 
 ## Further Reading
 
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Component topology, packet/EVE pipelines, threading/IPC boundaries, ML/drift engine, and performance invariants.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — Full STRIDE threat matrix, attack surface analysis, adversarial ML/evasion limits, and risk mitigations.
 - [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md) — Mathematical formulation and 10-seed leakage-free empirical study of calibration poisoning, adaptive mimicry, LOAO unseen attacks, PSI/KS concept drift recovery, and component ablations.
-- [`EVALUATION.md`](EVALUATION.md) — Measured 10-seed ML benchmarks, Suricata `eve.json` throughput (`80,947 events/sec`), CIC-IDS2017 evaluations, adversarial PCAP delta, and core engine throughput (`48,165 events/sec`, `11.10 MB` RAM).
+- [`EVALUATION.md`](EVALUATION.md) — Measured 250k-event soak test, 10-seed ML benchmarks, Suricata `eve.json` throughput (`80,947 events/sec`), CIC-IDS2017 evaluations, adversarial PCAP delta, and core throughput (`47,821 events/sec`, `11.10 MB` RAM).
 - [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md) — Live Kali Linux -> macOS validation results and SIEM CEF samples.

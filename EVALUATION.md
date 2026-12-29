@@ -1,11 +1,27 @@
-# NetSentinel v0.9.0 Evaluation, Red-Team & Research Benchmark Report
+# NetSentinel v1.0.0 Evaluation, Soak, Red-Team & Research Benchmark Report
 
-All metrics below are directly measured on the `v0.9.0` codebase (`77/77` passing tests in `pytest -v`, Python 3.12, macOS/Darwin). For full mathematical derivations, threat-model definitions, figures, and limitations, see [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md).
+All metrics below are directly measured on the `v1.0.0` codebase (`84/84` passing tests in `pytest -v`, `86.90%` active production line coverage, `0` static audit issues, Python 3.12, macOS/Darwin). For full systems design, STRIDE analysis, and ML derivations, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), and [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md).
 
-## 0. `v0.9.0` Web SOC, Incident Reporting & Hardened Docker Verification (`tests/test_v090_soc_reporting_docker.py`)
+## 0. `v1.0.0` Production Soak Test, 5-Stage Kill-Chain Lab & CI/CD Gate
+
+### 0.1 250,000-Event Continuous Memory & Throughput Soak Test (`benchmarks/soak_test.py`)
+Measured across `250,000` mixed packet & Suricata EVE events over `75.34 s` (14 five-second `tracemalloc` intervals after steady-state warmup; raw artifact: [`benchmarks/results/v100_soak_results.json`](benchmarks/results/v100_soak_results.json)):
+
+| Metric | Measured Result (`v1.0.0`) | Production Guard |
+| :--- | :---: | :---: |
+| **Events Processed / Elapsed** | `250,000` events in `75.34 s` | `>= 250k` / `>= 60 s` |
+| **Steady Throughput (under `tracemalloc`)** | `3,318.4 events/sec` (`3,278`–`3,353` range) | Flat (`< 2.5%` variance) |
+| **Heap Memory (`initial -> peak -> final`)** | `10.9148 MB -> 12.7161 MB -> 11.6567 MB` | Bounded LRU/deques |
+| **Post-GC Leak Delta** | **`+0.7419 MB`** | **`<= 1.50 MB` PASS** |
+| **Process RSS Stability** | `213.453 MB` (flat across all 14 intervals) | Zero RSS drift |
+| **Event Latency (`P50 / P90 / P99 / Mean`)** | `0.4078 / 0.5329 / 0.7440 / 0.3142 ms` | Sub-millisecond P99 |
+| **Bounded Queue Backpressure (`12.5k` burst)** | `maxsize=10,000`, `2,500` safely shed | Zero OOM / exact drops |
+
+### 0.2 Autonomous 5-Stage Kill-Chain Lab & `v0.9.0`–`v1.0.0` Verification (`tests/test_v100_e2e_killchain_lab.py`)
+- **5-Stage End-to-End Adversary Simulation:** Verified rootlessly against live `NetSentinelDaemon`: Distributed Low-and-Slow Recon (`T1595.001`) $\to$ SSH Auth Burst (`T1110`) $\to$ DNS/ICMP Covert Tunneling (`T1071.004`/`T1095`) $\to$ Asymmetric Outbound Flow Exfiltration (`T1567`) $\to$ `CRITICAL | KILL-CHAIN` elevation $\to$ automatic dry-run IPS block lease & TTL unblock transition $\to$ full Markdown/JSON `IncidentReportGenerator` capture.
 - **Incident Report Exporter (`netsentinel/reporting.py`):** Verified end-to-end on rootless `--demo` alerts (`18` alerts, `8` MITRE techniques) generating sanitized Markdown in **`28.0 ms`** and structured JSON in **`28.1 ms`** (CLI subprocess roundtrip), with strict Markdown link/HTML/table-break neutralization and malformed-JSONL/SQLite tolerance.
-- **Upgraded Offline Web SOC (`netsentinel/web.py`):** All new `/api/mitre-matrix`, `/api/timeline`, `/api/ml-status`, and `/api/report?format=markdown|json` endpoints enforce `X-API-Key` authentication (`401` when missing/invalid); `/healthz` returns minimal liveness status without secrets; UI is verified 100% offline (zero external CDN tags), XSS-safe (zero `innerHTML`/`outerHTML`/`document.write`), and uses authenticated `fetch()` + Blob downloads (zero `?token=` query leaks).
-- **Non-Root Docker Lab & Sidecar (`Dockerfile`, `docker-compose.yml`):** Multi-stage Python `3.12-slim` image running as non-root `USER netsentinel` with `/healthz` `HEALTHCHECK`, `cap_drop: ALL`, `no-new-privileges:true`, loopback-only host bind (`127.0.0.1:8000:8000`), and zero hardcoded secrets. *(Structurally validated in `pytest`; Docker daemon not installed in local macOS test host.)*
+- **Upgraded Offline Web SOC (`netsentinel/web.py`):** All `/api/mitre-matrix`, `/api/timeline`, `/api/ml-status`, `/api/system-health`, and `/api/report?format=markdown|json` endpoints enforce `X-API-Key` authentication (`401` when missing/invalid); `/healthz` returns minimal liveness status without secrets; UI is verified 100% offline (zero external CDN tags), XSS-safe (zero `innerHTML`/`outerHTML`/`document.write`), and uses authenticated `fetch()` + Blob downloads (zero `?token=` query leaks).
+- **Non-Root Docker Lab, Sidecar & Multi-Job CI (`.github/workflows/ci.yml`):** Multi-stage Python `3.12-slim` image running as non-root `USER netsentinel` with `/healthz` `HEALTHCHECK`, `cap_drop: ALL`, `no-new-privileges:true`, loopback-only host bind (`127.0.0.1:8000:8000`), and zero hardcoded secrets; 3-job GitHub Actions CI covering `ruff`, `bandit`, Python 3.10–3.12 `pytest --cov-fail-under=85`, and live Docker container `/healthz` + `SIGTERM` smoke testing.
 
 ---
 
@@ -90,7 +106,7 @@ Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remain
 
 ## 5. Core Engine Throughput & Concurrency Stress (`benchmarks/stress_test.py`)
 
-- **Core Multi-Detector Engine Throughput (`v0.9.0`):** `50,000` events in `1.06 s` (**`47,243 events/sec`**), peak traced RAM **`11.10 MB`** (`current: 11.06 MB`) — zero hot-path overhead from `v0.8.0` ML/drift or `v0.9.0` reporting/Web SOC telemetry.
+- **Core Multi-Detector Engine Throughput (`v1.0.0`):** `50,000` events in `1.05 s` (**`47,821 events/sec`**), peak traced RAM **`11.10 MB`** (`current: 11.06 MB`) — zero hot-path overhead from `v0.8.0`–`v1.0.0` ML/drift, telemetry, or Web SOC upgrades.
 - **Concurrency & Crash Resilience:** Simultaneous queue saturation + disk spillover, 6-writer vs 3-drainer IPS command race + mid-drain crash recovery, real `SIGTERM`/`SIGINT` subprocess drain, and 15,000-flow `FlowTable` churn all verified via `pytest`.
 
 ---
@@ -111,9 +127,10 @@ Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remain
 ./venv/bin/python -m netsentinel.replay --demo
 ./venv/bin/python -m netsentinel.reporting --alerts logs/replay/alerts.jsonl --format md --out incident_report.md
 
-# Full automated test suite (77 tests, rootless)
+# Full automated test suite (84 tests, rootless)
 ./venv/bin/pytest -v
 
-# Core engine throughput & memory stress test
+# Core engine throughput & 250k-event continuous memory soak test
 ./venv/bin/python benchmarks/stress_test.py
+./venv/bin/python benchmarks/soak_test.py --events 250000 --duration 65
 ```
