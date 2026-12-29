@@ -1,0 +1,177 @@
+{
+  "version": "0.9.0",
+  "config": {
+    "min_events": 250000,
+    "min_duration_sec": 65.0,
+    "sample_interval_sec": 5.0,
+    "warmup_events": 45000,
+    "max_leak_mb": 1.5
+  },
+  "summary": {
+    "total_events": 250000,
+    "elapsed_sec": 75.34,
+    "avg_throughput_events_per_sec": 3318.4,
+    "initial_heap_mb": 10.9148,
+    "peak_heap_mb": 12.7161,
+    "final_heap_mb": 11.6567,
+    "leak_delta_mb": 0.7419,
+    "leak_guard_passed": true,
+    "rss_mb": 213.453,
+    "final_active_flows": 4500,
+    "queue_backpressure_check": {
+      "size": 10000,
+      "maxsize": 10000,
+      "enqueued_total": 10000,
+      "dropped_total": 2500
+    },
+    "latency": {
+      "count": 8192,
+      "p50_ms": 0.4078,
+      "p90_ms": 0.5329,
+      "p99_ms": 0.744,
+      "mean_ms": 0.3142
+    }
+  },
+  "intervals": [
+    {
+      "elapsed_sec": 5.09,
+      "total_events": 17000,
+      "interval_events_per_sec": 3342.2,
+      "heap_current_mb": 11.5545,
+      "heap_peak_mb": 11.8841,
+      "rss_mb": 213.453,
+      "active_flows": 4700,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 10.2,
+      "total_events": 34000,
+      "interval_events_per_sec": 3324.5,
+      "heap_current_mb": 11.1311,
+      "heap_peak_mb": 12.0089,
+      "rss_mb": 213.453,
+      "active_flows": 4900,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 15.29,
+      "total_events": 51000,
+      "interval_events_per_sec": 3339.1,
+      "heap_current_mb": 11.1777,
+      "heap_peak_mb": 12.0089,
+      "rss_mb": 213.453,
+      "active_flows": 3850,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 20.48,
+      "total_events": 68000,
+      "interval_events_per_sec": 3278.4,
+      "heap_current_mb": 10.6898,
+      "heap_peak_mb": 12.1034,
+      "rss_mb": 213.453,
+      "active_flows": 4050,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 25.51,
+      "total_events": 84500,
+      "interval_events_per_sec": 3279.6,
+      "heap_current_mb": 10.9844,
+      "heap_peak_mb": 12.1034,
+      "rss_mb": 213.453,
+      "active_flows": 3950,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 30.52,
+      "total_events": 101000,
+      "interval_events_per_sec": 3290.7,
+      "heap_current_mb": 11.2747,
+      "heap_peak_mb": 12.1034,
+      "rss_mb": 213.453,
+      "active_flows": 3850,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 35.59,
+      "total_events": 118000,
+      "interval_events_per_sec": 3353.5,
+      "heap_current_mb": 10.7904,
+      "heap_peak_mb": 12.2018,
+      "rss_mb": 213.453,
+      "active_flows": 4050,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 40.74,
+      "total_events": 135000,
+      "interval_events_per_sec": 3302.4,
+      "heap_current_mb": 11.3421,
+      "heap_peak_mb": 12.2018,
+      "rss_mb": 213.453,
+      "active_flows": 4250,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 45.83,
+      "total_events": 152000,
+      "interval_events_per_sec": 3336.5,
+      "heap_current_mb": 10.8965,
+      "heap_peak_mb": 12.2018,
+      "rss_mb": 213.453,
+      "active_flows": 4450,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 50.97,
+      "total_events": 169000,
+      "interval_events_per_sec": 3307.7,
+      "heap_current_mb": 11.8563,
+      "heap_peak_mb": 12.7161,
+      "rss_mb": 213.453,
+      "active_flows": 4650,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 56.07,
+      "total_events": 186000,
+      "interval_events_per_sec": 3336.5,
+      "heap_current_mb": 12.4304,
+      "heap_peak_mb": 12.7161,
+      "rss_mb": 213.453,
+      "active_flows": 4850,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 61.21,
+      "total_events": 203000,
+      "interval_events_per_sec": 3306.9,
+      "heap_current_mb": 11.426,
+      "heap_peak_mb": 12.7161,
+      "rss_mb": 213.453,
+      "active_flows": 3800,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 66.3,
+      "total_events": 220000,
+      "interval_events_per_sec": 3338.0,
+      "heap_current_mb": 11.9528,
+      "heap_peak_mb": 12.7161,
+      "rss_mb": 213.453,
+      "active_flows": 4000,
+      "packet_queue_size": 0
+    },
+    {
+      "elapsed_sec": 71.43,
+      "total_events": 237000,
+      "interval_events_per_sec": 3315.9,
+      "heap_current_mb": 11.4373,
+      "heap_peak_mb": 12.7161,
+      "rss_mb": 213.453,
+      "active_flows": 4200,
+      "packet_queue_size": 0
+    }
+  ]
+}
