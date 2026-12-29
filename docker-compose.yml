@@ -1,12 +1,80 @@
 services:
-  netsentinel:
-    build: .
-    container_name: netsentinel
-    network_mode: host
-    cap_add:
-      - NET_RAW
-      - NET_ADMIN
+  netsentinel-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: netsentinel-demo
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      NETSENTINEL_WEB_HOST: "0.0.0.0"
+      NETSENTINEL_WEB_PORT: "8000"
+      NETSENTINEL_API_KEY: "${NETSENTINEL_API_KEY:-}"
+    command:
+      - python
+      - -m
+      - netsentinel.run
+      - --demo
+      - --profile
+      - lab
+      - --ioc-feed
+      - /app/sample_pcaps/sample_iocs.json
+      - --rules
+      - /app/sample_pcaps/sample_rules.json
+      - --log
+      - /app/logs/alerts.jsonl
+      - --cef-log
+      - /app/logs/alerts.cef
+      - --db
+      - /app/logs/state.db
     volumes:
-      - ./logs:/app/logs
-    command: ["-i", "eth0"]
+      - netsentinel_demo_logs:/app/logs
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
+
+  netsentinel-suricata-sidecar:
+    profiles:
+      - sidecar
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: netsentinel-suricata-sidecar
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      NETSENTINEL_WEB_HOST: "0.0.0.0"
+      NETSENTINEL_WEB_PORT: "8000"
+      NETSENTINEL_API_KEY: "${NETSENTINEL_API_KEY:-}"
+    command:
+      - python
+      - -m
+      - netsentinel.run
+      - --eve
+      - /data/suricata/eve.json
+      - --follow
+      - --ioc-feed
+      - /data/intel/sample_iocs.json
+      - --rules
+      - /data/intel/sample_rules.json
+      - --log
+      - /app/logs/alerts.jsonl
+      - --cef-log
+      - /app/logs/alerts.cef
+      - --db
+      - /app/logs/state.db
+    volumes:
+      - ${SURICATA_LOG_DIR:-/var/log/suricata}:/data/suricata:ro
+      - ./sample_pcaps:/data/intel:ro
+      - netsentinel_sidecar_logs:/app/logs
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  netsentinel_demo_logs:
+  netsentinel_sidecar_logs:
