@@ -82,6 +82,7 @@ def main():
     web_env = os.environ.copy()
     web_env["NETSENTINEL_ALERTS_PATH"] = eff_log
     web_env["NETSENTINEL_EVIDENCE_DIR"] = eff_evidence
+    web_env["NETSENTINEL_ML_STATUS_PATH"] = os.path.join(os.path.dirname(eff_log) or ".", "ml_status.json")
 
     if args.eve:
         console.print("[bold green][*] Launching NetSentinel Suricata Hybrid Stack (eve.json + Web SOC)...[/bold green]")

@@ -253,6 +253,40 @@ class SuricataEveIngestor:
         self.lines_read = 0
         self.events_parsed = 0
         self.malformed_lines = 0
+        if self.write_logs:
+            self._persist_hybrid_status()
+
+    def _persist_hybrid_status(self) -> None:
+        status_path = os.path.join(os.path.dirname(self.log_path) or ".", "ml_status.json")
+        payload = {
+            "available": True,
+            "profile": self.policy.profile,
+            "ml_mode": "suricata_hybrid_eve",
+            "scaler_type": "n/a",
+            "fpr_budget_alpha": self.policy.ml_fpr_budget,
+            "ensemble_weight": self.policy.ml_ensemble_weight,
+            "decision_threshold": None,
+            "calibration_source": "suricata_eve_sensor",
+            "ioc_indicators": self.ioc_matcher.total_indicators,
+            "custom_rules": len(self.rule_engine.rules),
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "drift": {
+                "status": "STABLE",
+                "max_psi": 0.0,
+                "max_ks": 0.0,
+                "drifted_features": [],
+                "recalibration_recommended": False,
+                "window_samples": 0,
+            },
+        }
+        try:
+            os.makedirs(os.path.dirname(status_path) or ".", exist_ok=True)
+            tmp_path = f"{status_path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, status_path)
+        except OSError:
+            pass
         self.events_by_type: Counter[str] = Counter()
         self.ioc_hits = 0
         self.custom_rule_hits = 0

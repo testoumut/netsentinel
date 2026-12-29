@@ -425,9 +425,62 @@ class NetSentinelDaemon:
         self.worker_thread: threading.Thread | None = None
         self.ips_worker_thread: threading.Thread | None = None
         self._shutdown_done = False
+        self.ml_status_path = os.path.join(os.path.dirname(self.log_path) or ".", "ml_status.json")
+        self._persist_ml_status()
 
         if start_workers:
             self.start_workers()
+
+    def build_ml_status_snapshot(self) -> dict:
+        """Build JSON-serializable runtime policy, ML engine, and drift telemetry snapshot."""
+        last_rep = self.ml_engine.drift_monitor.last_report
+        if last_rep is not None:
+            drift_payload = {
+                "status": last_rep.status,
+                "max_psi": last_rep.max_psi,
+                "max_ks": last_rep.max_ks,
+                "drifted_features": list(last_rep.drifted_features),
+                "recalibration_recommended": last_rep.recalibration_recommended,
+                "window_samples": last_rep.window_samples,
+            }
+        else:
+            drift_payload = {
+                "status": "STABLE",
+                "max_psi": 0.0,
+                "max_ks": 0.0,
+                "drifted_features": [],
+                "recalibration_recommended": False,
+                "window_samples": len(self.ml_engine.drift_monitor._buffer),
+            }
+        return {
+            "available": True,
+            "profile": self.policy.profile,
+            "ml_mode": self.ml_engine.mode,
+            "scaler_type": self.ml_engine.scaler_type,
+            "fpr_budget_alpha": self.ml_engine.fpr_budget_alpha,
+            "ensemble_weight": self.ml_engine.ensemble_weight,
+            "decision_threshold": (
+                round(float(self.ml_engine.decision_threshold), 4)
+                if self.ml_engine.decision_threshold is not None
+                else None
+            ),
+            "calibration_source": self.ml_engine.metadata.get("calibration_source", "unknown"),
+            "ioc_indicators": self.ioc_matcher.total_indicators,
+            "custom_rules": len(self.rule_engine.rules),
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "drift": drift_payload,
+        }
+
+    def _persist_ml_status(self) -> None:
+        """Atomically persist ML/drift telemetry snapshot for Web SOC and reporting (never per packet)."""
+        try:
+            os.makedirs(os.path.dirname(self.ml_status_path) or ".", exist_ok=True)
+            tmp_path = f"{self.ml_status_path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(self.build_ml_status_snapshot(), f, indent=2)
+            os.replace(tmp_path, self.ml_status_path)
+        except OSError:
+            pass
 
     def start_workers(self) -> None:
         if self.worker_thread is None or not self.worker_thread.is_alive():
@@ -588,6 +641,7 @@ class NetSentinelDaemon:
             if self.enable_console:
                 console.print(f"[dim][*] IPS TTL expired: automatically unblocked {unblocked}[/dim]")
 
+        drift_updated = False
         for src_ip, ports in list(self.win_ports.items()):
             pkt_count = self.win_pkts[src_ip]
             avg_size = self.win_bytes[src_ip] / pkt_count if pkt_count else 0.0
@@ -601,6 +655,8 @@ class NetSentinelDaemon:
                     stealth_count / pkt_count,
                     float(avg_size),
                 ])
+                if drift_report is not None:
+                    drift_updated = True
                 if drift_report is not None and drift_report.status in ("MODERATE_DRIFT", "SEVERE_DRIFT"):
                     feats = ", ".join(drift_report.drifted_features) or "multi-feature"
                     recal_note = " — recalibration recommended" if drift_report.recalibration_recommended else ""
@@ -659,6 +715,8 @@ class NetSentinelDaemon:
         self.win_syn.clear()
         self.win_fin.clear()
         self.win_xmas.clear()
+        if drift_updated:
+            self._persist_ml_status()
 
     def _evaluate_ioc_and_rules(self, event: dict, event_type: str, now_ts: float) -> None:
         if self.ioc_matcher.total_indicators > 0:
@@ -1023,6 +1081,7 @@ class NetSentinelDaemon:
             self.siem.close()
             if hasattr(self.state, "close"):
                 self.state.close()
+            self._persist_ml_status()
 
 
 def run_daemon(
