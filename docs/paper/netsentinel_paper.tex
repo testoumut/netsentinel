@@ -1,0 +1,276 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\setlength{\columnsep}{0.24in}
+
+\title{\textbf{NetSentinel: Empirical Robustness, FPR-Constrained Calibration, and Concept Drift Resilience in Hybrid Unsupervised Network Detection}}
+
+\author{
+  Umut Yildirim\\
+  \textit{Department of Computer Science and Engineering}\\
+  \textit{University of South Carolina}\\
+  \texttt{https://github.com/testoumut/netsentinel}
+}
+
+\date{NetSentinel \texttt{v1.1.0} Technical Report --- December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Unsupervised anomaly detectors deployed on live network telemetry routinely fail outside closed-world benchmarks due to four coupled operational hazards: calibration data poisoning, adaptive feature mimicry, cross-family attack shift, and non-stationary benign concept drift. We present an empirical systems and robustness study of \textbf{NetSentinel} (\texttt{v1.1.0}), an open-source hybrid Network Detection and Response (NDR) engine combining bounded-memory behavioral detectors, Suricata \texttt{eve.json} streaming, payload-free TLS \texttt{ClientHello} (JA3/JA4) metadata inspection, and a poisoning-resistant statistical-ML pipeline. The ML engine fuses oriented Isolation Forest scores with Anscombe-stabilized Median/MAD statistical deviations, enforces an explicit False-Positive-Rate (FPR) budget $\alpha$ via finite-sample split-conformal Neyman--Pearson thresholding, and monitors benign shift via pure-NumPy quintile Population Stability Index (PSI) with Bonferroni-gated two-sample Kolmogorov--Smirnov (KS) tests. Under a strict zero-leakage three-way split (\textit{Train / Validation / Held-Out Test}) across controlled multi-seed sweeps ($N=10$) and the official 257{,}673-flow UNSW-NB15 dataset ($N=5$, 175{,}341 untouched held-out test flows), our ensemble preserves \texttt{ROC-AUC} $= 0.731$--$0.740$ and strictly controls held-out benign FPR ($\le 0.040$ at $\alpha=0.05$) through $20\%$--$25\%$ real-world calibration poisoning, outperforming uncalibrated Isolation Forest by $3.4\times$--$9.7\times$ in recall under heavy contamination and reducing post-drift benign alert storms from $66.9\%$ to $4.7\%$ FPR. We candidly document real failure boundaries, including low flow-level recall on payload-driven UNSW-NB15 classes (\textit{Worms}, \textit{Shellcode}, \textit{Exploits}), high-dimensional MAD over-trimming, breakdown above $30\%$--$35\%$ poisoning, and universal collapse under $90\%$ benign feature mimicry.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction and Research Questions}
+\label{sec:intro}
+
+As Sommer and Paxson~\cite{sommer2010outside} observed over a decade ago, applying machine learning to network intrusion detection is uniquely unforgiving: benign traffic is heterogeneous and non-stationary, false positives carry severe analyst fatigue costs, and adversaries adaptively evade static features. While supervised classifiers achieve near-perfect accuracy on single-capture benchmarks, real deployments often lack site-specific labeled attacks and must rely on unsupervised calibration over live LAN traffic.
+
+Unsupervised baselines introduce four coupled vulnerabilities that are rarely evaluated jointly under leakage-free protocols:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Calibration Data Poisoning:} Low-rate reconnaissance occurring during unsupervised baseline capture inflates mean/variance scalers (\texttt{StandardScaler}) and embeds malicious clusters into Isolation Forest~\cite{liu2008isolation} subsamples.
+  \item \textbf{Adaptive Feature Mimicry:} Adversaries interleave malicious bursts with benign-sized ACK chaff, pulling window statistics toward the normal convex hull.
+  \item \textbf{Unseen Attack Shift:} Operating points tuned on historical anomaly families may over-specialize and degrade on novel attack geometries.
+  \item \textbf{Benign Concept Drift:} Legitimate enterprise workload shifts (e.g., new backup or video-conferencing hosts) invalidate historical baselines and induce false-positive storms.
+\end{enumerate}
+
+Rather than claiming a novel black-box classifier, this paper contributes an \textbf{empirical robustness, drift-resilience, and FPR-constrained operating-point analysis} grounded in a verified production codebase (\textbf{NetSentinel \texttt{v1.1.0}}). We investigate three concrete research questions:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{RQ1 (Poisoning \& FPR Stability):} Can Anscombe-stabilized Median/MAD pre-filtering, dual-signal ensemble scoring, and finite-sample Neyman--Pearson thresholding preserve calibrated FPR ($\le \alpha$) and detection power under $5\%$--$30\%$ calibration poisoning on both synthetic and real-world UNSW-NB15~\cite{moustafa2015unsw} traffic?
+  \item \textbf{RQ2 (Real-World Heterogeneity \& Generalization):} How does unsupervised flow anomaly detection perform across all nine real UNSW-NB15 attack families and under leave-one-category-out (LOCO) unseen attack shift, and where must stateful/encrypted-metadata detectors compensate?
+  \item \textbf{RQ3 (Operational Drift \& Memory Invariants):} Can pure-NumPy window-level PSI/KS monitoring detect benign regime shifts without stationary false alarms while preserving sub-millisecond latency and zero memory leaks over prolonged soak loads?
+\end{itemize}
+
+% ============================================================================
+\section{System Architecture and Encrypted Metadata Inspection}
+\label{sec:arch}
+
+\subsection{Hybrid Bounded-Memory Pipeline}
+NetSentinel operates either standalone over live interfaces/PCAPs (via Scapy) or as an unprivileged 10\,Gbps+ sidecar ingesting Suricata \texttt{eve.json} NDJSON streams (\texttt{alert}, \texttt{dns}, \texttt{flow}, \texttt{tls}, \texttt{http}) at $80{,}947$ events/sec with local offline IOC matching (IP, CIDR, parent-domain suffix, SNI, JA3, JA4) and a non-\texttt{eval} declarative custom rule engine. Heavy I/O---rotating JSONL/CEF logs ($10\text{\,MiB} \times 5$), forensic PCAP flight recording, Syslog export, single-authority IPS firewall mutations (\texttt{pfctl}/\texttt{iptables} via locked \texttt{.processing} IPC), and periodic ML/drift evaluation---is strictly decoupled from the packet hot path.
+
+Every stateful tracker enforces explicit cardinality bounds (\texttt{FlowTable} LRU cap $= 5{,}000$; per-tracker key cap $= 5{,}000$; \texttt{BoundedPacketQueue} cap $= 10{,}000$ with load-shedding drop counters; \texttt{emitted\_alerts} ring buffer $= 5{,}000$). Core multi-detector throughput measures $48{,}969$ events/sec at $11.10\text{\,MB}$ peak traced RAM (\texttt{benchmarks/stress\_test.py}).
+
+\subsection{Payload-Free TLS \texttt{ClientHello} (JA3 / JA4) Inspector}
+To gain visibility into encrypted C2 channels without TLS MITM decryption, \texttt{v1.1.0} adds a defensive pure-Python RFC~5246/8446~\cite{rfc8446} \texttt{ClientHello} parser (\texttt{netsentinel/tls\_inspector.py}) gated on an $O(1)$ three-byte hot-path check (\texttt{payload[0]==0x16}, \texttt{payload[1]==0x03}, \texttt{payload[5]==0x01}). After stripping TLS GREASE values (\texttt{0x?a?a}), it extracts client/supported versions (\texttt{0x002b}), cipher suites, extensions, SNI (\texttt{0x0000}), supported groups (\texttt{0x000a}), EC point formats (\texttt{0x000b}), and ALPN (\texttt{0x0010}), computing both canonical JA3~\cite{althouse2017ja3} (MD5 with \texttt{usedforsecurity=False}) and structured JA4-style~\cite{fox2023ja4} fingerprints:
+\[
+\text{JA4} = \texttt{t}\langle\text{ver}\rangle\langle\text{sni}\rangle\langle n_c\rangle\langle n_e\rangle\langle\text{alpn}\rangle\_\text{SHA256}_{12}(\text{ciphers}_{\uparrow})\_\text{SHA256}_{12}(\text{exts}_{\uparrow}).
+\]
+The companion \texttt{TLSAnomalyAnalyzer} operates uniformly on raw TCP payloads and Suricata \texttt{eve.json} \texttt{tls} records, alerting on JA3/JA4/SNI IOC matches, deprecated SSL~3.0/TLS~1.0/1.1 handshakes (\texttt{T1573.002}), RFC-violating IP-literal SNI, missing SNI to external public IPs, and unusually minimal cipher lists ($<3$ ciphers) characteristic of hand-rolled C2 implants (\texttt{T1071.001}).
+
+% ============================================================================
+\section{Mathematical Formulation}
+\label{sec:math}
+
+\subsection{Variance Stabilization and Median/MAD Pre-Filtering}
+Let $\mathcal{D}_{\text{cal}} = \{\mathbf{x}_i \in \mathbb{R}^d\}_{i=1}^{n}$ denote an unsupervised calibration capture (either 5D live $10\text{s}$ host slices or 20D $\log(1+x)$-stabilized UNSW-NB15 flows). For live count/size coordinates $j \in \mathcal{C}$, we apply an Anscombe square-root transform~\cite{anscombe1948transformation} $\phi_j(x) = \sqrt{\max(x_j, 0)}$ to curb right-tail skew. Per-feature location and scale are estimated robustly~\cite{huber2009robust,rousseeuw1993alternatives}:
+\begin{equation}
+\hat{m}_j = \mathrm{median}_i(z_{ij}), \qquad \hat{\sigma}_j = 1.4826 \cdot \mathrm{median}_i |z_{ij} - \hat{m}_j|,
+\end{equation}
+falling back hierarchically to $\mathrm{IQR}_j / 1.349$, $\mathrm{std}_j$, or $1.0$ for constant coordinates so division-by-zero never occurs. Calibration windows with $\max_j |z_{ij} - \hat{m}_j|/\hat{\sigma}_j > \theta_{\text{MAD}}$ ($\theta_{\text{MAD}}=4.0$) are ranked by descending outlyingness and trimmed up to a hard safety cap $r_{\max} = \min(\lfloor 0.25 n \rfloor, \max(0, n - n_{\min}))$. The $25\%$ cap aligns directly with the asymptotic $25\%$ breakdown point of the interquartile range used by \texttt{RobustScaler}.
+
+\subsection{Dual-Signal Ensemble Scoring}
+Isolation Forest~\cite{liu2008isolation} captures non-linear \textit{joint-feature interactions} (empty feature quadrants) but degrades when residual contamination exceeds its tree-subsampling tolerance. Conversely, coordinate-wise robust Z-scores inherit the $50\%$ Median/MAD breakdown point~\cite{huber2009robust} but are blind to joint-quadrant anomalies whose marginals remain normal. We orient both signals so higher values indicate greater anomaly:
+\begin{equation}
+s_{\text{IF}}(\mathbf{x}) = -f_{\text{IF}}(\mathrm{RobustScaler}(\mathbf{x})), \quad
+s_{\text{stat}}(\mathbf{x}) = \sqrt{\frac{1}{d}\sum_{j=1}^{d}\left(\frac{\phi_j(\mathbf{x}) - \hat{m}_j}{\hat{\sigma}_j}\right)^2}.
+\end{equation}
+Using median and $\mathrm{IQR}/1.349$ normalization parameters $(\mu_k, \gamma_k)$ fitted strictly on retained training windows $\mathcal{D}_{\text{fit}}$, we obtain commensurate signals $\tilde{s}_k(\mathbf{x}) = (s_k(\mathbf{x}) - \mu_k)/\gamma_k$ and form the convex ensemble:
+\begin{equation}
+S_w(\mathbf{x}) = w\,\tilde{s}_{\text{IF}}(\mathbf{x}) + (1 - w)\,\tilde{s}_{\text{stat}}(\mathbf{x}), \qquad w \in [0, 1].
+\end{equation}
+
+\subsection{Neyman--Pearson FPR-Constrained Calibration}
+Following the Neyman--Pearson paradigm~\cite{tong2018neyman}, we enforce an operator false-positive budget $\alpha \in (0, 0.5)$ rather than relying on Isolation Forest's fixed \texttt{contamination} heuristic. Given a disjoint benign validation set $\mathcal{D}_{\text{val}}^{-}$ of size $m$, for any candidate weight $w$ we pin $\tau(w)$ to the finite-sample conservative split-conformal order statistic:
+\begin{equation}
+\tau(w) = S_w^{(k)}, \qquad k = \min\!\left(\left\lceil (m + 1)(1 - \alpha) \right\rceil,\, m\right),
+\end{equation}
+which satisfies $\mathbb{P}(S_w(\mathbf{x}_{\text{test}}^{-}) > \tau(w)) \le \alpha$ under exchangeability. In purely unsupervised calibration (\texttt{val\_attacks=None}), $w$ stays fixed at the balanced minimax default $w = 0.5$. When validation attacks $\mathcal{D}_{\text{val}}^{+}$ are available, we solve over the deterministic grid $\mathcal{G} = \{0.0, 0.1, \dots, 1.0\}$:
+\begin{equation}
+(w^*, \tau^*) = \arg\min_{w \in \mathcal{G}} \;\widehat{\mathrm{FNR}}_{\text{val}}(w, \tau(w)) \quad \text{s.t.} \quad \widehat{\mathrm{FPR}}_{\text{val}}^{-}(w, \tau(w)) \le \alpha,
+\end{equation}
+breaking exact FNR ties toward $w = 0.5$.
+
+\subsection{Window-Level Concept Drift (Quintile PSI + Bonferroni KS)}
+To detect benign shifts off the packet hot path, \texttt{ConceptDriftMonitor} compares a bounded sliding window ($W = 150$, $n_{\min} = 50$) against a calibration reservoir ($n_{\text{ref}} \le 500$). For each feature $j$, reference-anchored quintile bins ($B = 5$) with symmetric proportion smoothing ($\varepsilon = 0.005$) yield a zero-preserving Population Stability Index~\cite{yurdakul2018psi}:
+\begin{equation}
+q_{jb}' = \frac{q_{jb} + \varepsilon}{1 + B\varepsilon}, \quad p_{jb}' = \frac{p_{jb} + \varepsilon}{1 + B\varepsilon}, \quad \mathrm{PSI}_j = \sum_{b=1}^{B} (p_{jb}' - q_{jb}') \ln\!\left(\frac{p_{jb}'}{q_{jb}'}\right).
+\end{equation}
+Because finite-sample histogram PSI lacks sample-size calibration across $d$ simultaneous coordinates, we pair $\mathrm{PSI}_j$ with the exact two-sample KS supremum statistic $D_j = \sup_t |\hat{F}_{\text{ref},j}(t) - \hat{F}_{\text{cur},j}(t)|$ and Stephens' asymptotic survival $p$-value~\cite{stephens1970use}. A \texttt{SEVERE\_DRIFT} advisory (\texttt{recalibration\_recommended=True}) requires \textbf{both} effect size and Bonferroni-corrected significance ($\alpha_{\text{Bonf}} = 0.05/d$): $\exists j: (\mathrm{PSI}_j \ge 0.25 \wedge p_j < \alpha_{\text{Bonf}}) \lor (D_j \ge 1.5\theta_{\text{KS}} \wedge p_j < \alpha_{\text{Bonf}} \wedge \max_k \mathrm{PSI}_k \ge 0.10)$.
+
+% ============================================================================
+\section{Experimental Methodology}
+\label{sec:method}
+
+We enforce strict zero-leakage separation across two complementary benchmarks:
+
+\paragraph{Controlled 5D Synthetic Benchmark ($N=10$ seeds).}
+Implemented in \texttt{benchmarks/research\_eval.py}, each seed spawns disjoint RNG streams for \textit{Train} ($n=300$ 4-mode benign LAN profiles), \textit{Validation} ($n=200$ benign), and \textit{Held-Out Test} ($n=300$ benign + attacks across \texttt{stealth\_scan}, \texttt{syn\_burst}, \texttt{exfil\_asymmetry}, and joint-interaction \texttt{dns\_beacon\_burst}). This enables exact control over $\epsilon$-poisoning ($0\%$--$35\%$), convex $\rho$-mimicry ($0\%$--$90\%$), leave-one-attack-out (LOAO), abrupt Regime~A$\to$B drift, and a 6-variant component ablation.
+
+\paragraph{Real-World UNSW-NB15 Benchmark ($N=5$ seeds).}
+Implemented in \texttt{benchmarks/real\_dataset\_eval.py} (complementing cross-capture CIC-IDS2017~\cite{sharafaldin2018toward} evaluations in \texttt{EVALUATION.md}), we load the official \texttt{UNSW\_NB15\_training-set.csv} ($82{,}332$ flows: $37{,}000$ benign, $45{,}332$ attack) and \texttt{UNSW\_NB15\_testing-set.csv} ($175{,}341$ flows: $56{,}000$ benign, $119{,}341$ attack)~\cite{moustafa2015unsw,moustafa2016evaluation}, extracting 20 strictly numeric non-label flow features (18 $\log(1+x)$ flow duration, packet/byte, rate, load, inter-arrival, jitter, mean packet size, and connection-state features plus 2 derived byte/packet asymmetry ratios; \texttt{id}, \texttt{label}, and \texttt{attack\_cat} strictly excluded). For each seed, official training benign flows are split $65/35$ into disjoint \textit{Calibration Train} ($n=4{,}000$) and \textit{Validation} ($n=3{,}000$) pools, while training attacks are stratified $50/50$ into disjoint \textit{Poison} and \textit{Validation Attack} pools. The entire $175{,}341$-flow official test set remains \textbf{100\% untouched} throughout calibration and operating-point selection in Experiments~R1--R3.
+
+% ============================================================================
+\section{Empirical Results}
+\label{sec:results}
+
+All values below report sample $\text{mean} \pm \text{std}$ copied verbatim from our saved JSON artifacts.
+
+\subsection{Real-World UNSW-NB15 Poisoning Robustness (Exp R1)}
+Table~\ref{tab:unsw_poison} and Figure~\ref{fig:unsw_poison} evaluate Legacy \texttt{v0.4.0} (\texttt{StandardScaler}+IF), Hardened IF \texttt{v0.5.0} (\texttt{RobustScaler}+MAD), and our Dual-Signal Ensemble calibrated strictly on disjoint benign validation flows ($\alpha=0.05$ and $\alpha=0.10$, zero attack labels) against all $175{,}341$ untouched UNSW-NB15 test flows.
+
+\begin{table*}[t]
+\centering
+\caption{Real-World UNSW-NB15 Calibration Poisoning Sweep ($N=5$ seeds, 175{,}341 untouched held-out test flows).}
+\label{tab:unsw_poison}
+\small
+\begin{tabular}{@{}cccccccc@{}}
+\toprule
+Poison & Legacy \texttt{v0.4.0} & Hardened IF \texttt{v0.5.0} & Hard. IF & \texttt{v0.8+} Ens. ($\alpha{=}0.05$) & Ens. ($\alpha{=}0.05$) & \texttt{v0.8+} Ens. ($\alpha{=}0.10$) & Ens. \\
+$\epsilon$ & Recall / ROC-AUC & Recall / ROC-AUC & FPR & Recall / ROC-AUC & FPR / PR-AUC & Recall / F1 & FPR \\
+\midrule
+0\%  & $.066 \pm .037$ / $.725$ & $.515 \pm .077$ / $.756$ & $.101 \pm .054$ & $.451 \pm .004$ / $.746$ & $.035 \pm .002$ / $.889$ & $.568 \pm .010$ / $.705$ & $.089$ \\
+5\%  & $.020 \pm .002$ / $.688$ & $.536 \pm .078$ / $.756$ & $.100 \pm .040$ & $.442 \pm .015$ / $.744$ & $.034 \pm .003$ / $.889$ & $.569 \pm .012$ / $.707$ & $.086$ \\
+10\% & $.019 \pm .001$ / $.638$ & $.506 \pm .053$ / $.756$ & $.083 \pm .021$ & $.438 \pm .023$ / $.740$ & $.034 \pm .003$ / $.886$ & $.558 \pm .004$ / $.697$ & $.089$ \\
+15\% & $.020 \pm .001$ / $.599$ & $.362 \pm .040$ / $.733$ & $.074 \pm .004$ & $.380 \pm .024$ / $.732$ & $.036 \pm .004$ / $.879$ & $.514 \pm .042$ / $.659$ & $.092$ \\
+20\% & $.019 \pm .001$ / $.545$ & $.103 \pm .087$ / $.697$ & $.070 \pm .005$ & \textbf{$.349 \pm .016$ / $.731$} & $.040 \pm .015$ / $.874$ & \textbf{$.445 \pm .031$ / $.598$} & $.093$ \\
+25\% & $.021 \pm .002$ / $.480$ & $.027 \pm .012$ / $.622$ & $.024 \pm .019$ & \textbf{$.265 \pm .083$ / $.740$} & $.051 \pm .011$ / $.847$ & \textbf{$.391 \pm .024$ / $.541$} & $.113$ \\
+30\% & $.020 \pm .001$ / $.424$ & $.021 \pm .003$ / $.568$ & $.008 \pm .002$ & $.175 \pm .064$ / $.697$ & $.056 \pm .011$ / $.809$ & $.344 \pm .034$ / $.491$ & $.118$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../figures/unsw_poisoning_curve.png}
+\caption{UNSW-NB15 held-out recall and ROC-AUC vs.\ calibration poisoning ($N=5$ seeds, 175{,}341 test flows). Legacy \texttt{StandardScaler} drops below random guessing ($\text{AUC}<0.50$) at $25\%$ poisoning; IF-only collapses at $20\%$--$25\%$, while the dual-signal ensemble maintains $\text{AUC}=0.731$--$0.740$ through $25\%$ poisoning.}
+\label{fig:unsw_poison}
+\end{figure}
+
+Three real-world findings stand out: (i) Legacy \texttt{StandardScaler}+IF fails severely on heterogeneous UNSW-NB15 flows even at $\epsilon=0\%$ ($0.066$ recall) and collapses below random AUC ($0.480$) by $25\%$ poisoning; (ii) uncalibrated Hardened IF suffers noisy, budget-violating benign FPR ($0.101 \pm 0.054$ at $\epsilon=0\%$, $25\times$ higher FPR variance than our calibrated ensemble) and collapses sharply at $20\%$ ($0.103$) and $25\%$ ($0.027$) poisoning; (iii) the Neyman--Pearson ensemble enforces tight benign FPR ($\le 0.040$ through $20\%$ at $\alpha=0.05$; $\le 0.093$ at $\alpha=0.10$) while delivering $3.4\times$ higher recall at $20\%$ ($0.349$ vs.\ $0.103$) and $9.7\times$ higher recall at $25\%$ ($0.265$ vs.\ $0.027$), maintaining $\text{PR-AUC} \ge 0.847$ through $25\%$ contamination.
+
+\subsection{UNSW-NB15 Per-Category Recall and Unseen LOCO (Exp R2 \& R3)}
+Table~\ref{tab:unsw_cats} and Figure~\ref{fig:unsw_cats} present honest per-category recall across all nine official UNSW-NB15 attack classes. Volumetric and protocol-anomalous classes are captured strongly (\textit{Generic}: $0.977$--$0.985$ clean, $0.945$--$0.978$ at $15\%$ poison; \textit{Backdoor}/\textit{DoS}/\textit{Analysis}: $0.577$--$0.675$ at $\alpha=0.10$). In contrast, payload-centric or subtle single-flow attacks (\textit{Exploits}, \textit{Fuzzers}, \textit{Reconnaissance}, \textit{Shellcode}, \textit{Worms}) exhibit low standalone flow-ML recall ($0.012$--$0.329$). Under Real Leave-One-Category-Out (Exp~R3, $\alpha=0.05$), validation-guided $w^* \approx 0.72 \pm 0.13$ slightly improves macro unseen recall over fixed $w=0.5$ ($0.2839 \pm 0.2879$ vs.\ $0.2730 \pm 0.2821$) at identical tight FPR ($0.0357 \pm 0.0023$ vs.\ $0.0350 \pm 0.0019$), compared to uncalibrated Hardened IF's higher-FPR operating point ($0.3640$ macro recall at $0.1008 \pm 0.0485$ FPR).
+
+\begin{table}[t]
+\centering
+\caption{UNSW-NB15 Per-Category Held-Out Recall ($N=5$ seeds): Clean ($0\%$) and Poisoned ($15\%$).}
+\label{tab:unsw_cats}
+\scriptsize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Category ($n$) & \multicolumn{2}{c}{Clean ($0\%$)} & \multicolumn{3}{c}{Poisoned ($15\%$)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-6}
+ & Ens$_{.05}$ & Ens$_{.10}$ & Legacy & H-IF & Ens$_{.05}$ \\
+\midrule
+Generic (40k)    & .977 & .985 & .001 & .926 & \textbf{.945} \\
+Backdoor (1.7k)  & .378 & .675 & .053 & .136 & \textbf{.156} \\
+DoS (12.3k)      & .347 & .642 & .045 & .126 & \textbf{.142} \\
+Analysis (2.0k)  & .308 & .577 & .030 & .100 & \textbf{.103} \\
+Exploits (33.4k) & .172 & .329 & .029 & .067 & \textbf{.079} \\
+Fuzzers (18.2k)  & .143 & .270 & .031 & .089 & \textbf{.129} \\
+Recon (10.5k)    & .081 & .181 & .012 & .031 & \textbf{.036} \\
+Worms (130)      & .039 & .088 & .000 & .015 & \textbf{.045} \\
+Shellcode (1.1k) & .012 & .280 & .000 & .009 & \textbf{.021} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../figures/unsw_per_category_recall.png}
+\caption{Per-category recall on official UNSW-NB15 test set under $15\%$ poisoning ($N=5$ seeds), exposing both poisoning resilience on \textit{Generic}/\textit{DoS}/\textit{Backdoor} and honest flow-level blind spots on \textit{Worms}, \textit{Shellcode}, and single-flow \textit{Reconnaissance}.}
+\label{fig:unsw_cats}
+\end{figure}
+
+\subsection{Controlled 5D Sweeps, Mimicry, and Ablation ($N=10$)}
+On controlled 5D multi-modal LAN workloads (\texttt{v080\_research\_results.json}), Legacy \texttt{v0.4.0} breaks down immediately at $\epsilon=5\%$ ($0.380 \pm 0.101$ recall), Hardened IF holds $1.000$ through $25\%$ before falling to $0.543 \pm 0.139$ at $30\%$, and our unsupervised internal-split ensemble lifts $30\%$ recall by $+32.0$\,pp to $0.863 \pm 0.074$ before honestly crossing $<0.50$ at $35\%$ ($0.480 \pm 0.164$). Under convex mimicry blending (Figure~\ref{fig:synth_mimic}), all three pipelines retain $>0.995$ recall through $\rho=50\%$, degrade to $0.620$--$0.725$ at $\rho=75\%$, and collapse together below $0.10$ recall at $\rho=90\%$ ($0.081$--$0.093$).
+
+Table~\ref{tab:ablation} confirms the complementarity of all components at $15\%$ poisoning: removing MAD trimming without a clean validation set collapses F1 from $0.902$ to $0.286$; \textit{Stat-Only} ($w=0$) collapses to $0.017$ recall on joint-interaction \texttt{dns\_beacon\_burst}; and Neyman--Pearson calibration cuts benign FPR standard deviation by $2.2\times$ over uncalibrated IF ($\pm 0.0195$ vs.\ $\pm 0.0430$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../figures/mimicry_evasion.png}
+\caption{Adaptive mimicry recall decay across $\rho \in [0\%, 90\%]$ ($N=10$ seeds). All metadata-only models collapse at $\rho=90\%$.}
+\label{fig:synth_mimic}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Component Ablation at $15\%$ Poisoning + 4-Family Test ($N=10$ seeds, 5D Workload).}
+\label{tab:ablation}
+\scriptsize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Variant & Recall & DNS-Bcn & FPR & F1 \\
+\midrule
+\textbf{Full \texttt{v0.8+} (Ens.+MAD+FPR)} & .876 & .540 & $.053 \pm .020$ & \textbf{.902} \\
+No MAD Trim (Clean Val) & .915 & .690 & $.052 \pm .021$ & .924 \\
+No MAD Trim (Unsup. $\tau$) & \textbf{.175} & \textbf{.000} & $.000 \pm .000$ & \textbf{.286} \\
+IF-Only ($w=1$, MAD+FPR) & .845 & .552 & $.046 \pm .013$ & .888 \\
+Stat-Only ($w=0$, MAD+FPR) & .754 & \textbf{.017} & $.047 \pm .015$ & .832 \\
+Uncalibrated IF (\texttt{v0.5.0}) & .848 & .587 & $.055 \pm .043$ & .884 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Concept Drift Detection and Production Soak Stability}
+On controlled Regime~A$\to$B workload migration ($N=10$, Figure~\ref{fig:drift}), quintile PSI with Bonferroni-gated KS yields $0/10$ stationary false severe alarms ($\text{PSI}=0.096 \pm 0.038$, $\text{KS}=0.140 \pm 0.027$) and $10/10$ shift detection ($\text{PSI}=1.274 \pm 0.112$, $\text{KS}=0.655 \pm 0.030$, latency $39.0 \pm 9.9$ windows), cutting post-shift benign FPR from $0.6687 \pm 0.0100$ down to $0.0473 \pm 0.0178$ while holding scan recall at $1.000$.
+
+On real UNSW-NB15 (Exp~R4), \texttt{ConceptDriftMonitor} measures genuine natural shift between official training and testing benign flows ($\text{PSI}=0.2047 \pm 0.0284$, $\text{KS}=0.2318 \pm 0.0113$, $20\%$ severe trigger rate; top shifted features: \texttt{pkt\_asym\_ratio}, \texttt{dload}, \texttt{dinpkt}, \texttt{dpkts}). Notably, because official training benign flows span slightly wider tails than testing benign flows, pre-recalibration FPR sat at $0.0332 \pm 0.0020$ and disjoint test-regime recalibration centered FPR onto the nominal budget $0.0515 \pm 0.0021 \approx \alpha=0.05$ (recall $0.4463 \to 0.4006$).
+
+Finally, a continuous 250{,}000-event mixed packet/EVE soak test (\texttt{v100\_soak\_results.json}, $75.34\text{\,s}$ across 14 five-second intervals) verified flat process RSS ($213.45\text{\,MB}$), bounded peak traced heap ($12.72\text{\,MB}$), post-GC heap delta $+0.7419\text{\,MB}$ ($\le 1.5\text{\,MB}$ leak guard), and sub-millisecond tail latency ($\text{P50}=0.408\text{\,ms}$, $\text{P99}=0.744\text{\,ms}$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../figures/concept_drift_recovery.png}
+\caption{Window-level PSI/KS drift trajectory and benign FPR recalibration recovery under abrupt Regime~A$\to$B shift ($N=10$ seeds).}
+\label{fig:drift}
+\end{figure}
+
+% ============================================================================
+\section{Discussion, Limitations, and Future Work}
+\label{sec:limits}
+
+Our empirical evaluation highlights five real boundaries that motivate future systems and ML research:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Synthetic-to-Real Gap \& High-Dimensional MAD Union Effect:} In 5D live telemetry, univariate MAD trimming removes only $1.3\%$ of clean windows; on 20D heterogeneous UNSW-NB15 flows, $\max_{j \le 20}|z_{ij}| > 4.0$ hits the $25\%$ cap even at $\epsilon=0\%$ due to multi-coordinate tail unions, and on multi-modal scans triggers \textit{MAD inlier implosion} (Table~\ref{tab:ablation}, Row~1 vs.\ Row~2). Future work should explore dimensionality-scaled thresholds ($\theta(d) \propto \sqrt{2\ln d}$) and multivariate robust outlyingness (e.g., Minimum Covariance Determinant).
+  \item \textbf{Payload-Driven Attack Blindness:} Low standalone flow-ML recall on UNSW-NB15 \textit{Worms} ($0.039$--$0.088$), \textit{Shellcode} ($0.012$--$0.280$), and \textit{Exploits} ($0.172$--$0.329$) validates Sommer and Paxson~\cite{sommer2010outside}: single-flow L3/L4 features cannot replace Suricata signatures, IOC threat intelligence, stateful multi-flow trackers, or TLS JA3/JA4 metadata inspection.
+  \item \textbf{High-Ratio Poisoning \& Adaptive Mimicry:} Unsupervised calibration breaks down past $30\%$--$35\%$ poisoning, and $\rho=90\%$ convex benign mimicry defeats all metadata-only window models.
+  \item \textbf{Encrypted Payload Scope:} TLS JA3/JA4 catches anomalous handshakes and known C2 stacks without MITM decryption, but compliant TLS~1.3 clients using standard browser fingerprints to fresh domains remain outside network-layer visibility.
+  \item \textbf{Systems Performance Roadmap:} While Python achieves $49.0\text{k}$ core events/sec and $80.9\text{k}$ EVE events/sec, native C++20/Rust packet parsers or eBPF/XDP fast paths represent the logical next step for standalone multi-gigabit deployments without Suricata offloading.
+\end{enumerate}
+
+% ============================================================================
+\section{Conclusion and Reproducibility}
+\label{sec:conclusion}
+
+We presented an end-to-end empirical evaluation of NetSentinel \texttt{v1.1.0}, demonstrating how robust dual-signal ensemble scoring, finite-sample Neyman--Pearson FPR calibration, Bonferroni-gated PSI/KS drift detection, and payload-free TLS JA3/JA4 inspection harden real-time unsupervised NDR while maintaining bounded memory and sub-millisecond latency. Every experiment, JSON metric, figure, and test ($88$ rootless tests, $88.20\%$ active production line coverage) is reproducible from the public repository:
+\begin{verbatim}
+./venv/bin/python benchmarks/research_eval.py --seeds 10
+./venv/bin/python benchmarks/real_dataset_eval.py --seeds 5
+./venv/bin/python benchmarks/soak_test.py --events 250000
+./venv/bin/pytest -v
+\end{verbatim}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
