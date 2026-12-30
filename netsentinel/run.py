@@ -6,7 +6,7 @@ import sys
 import time
 from rich.console import Console
 from netsentinel.config import POLICY_PROFILES
-from netsentinel.replay import resolve_replay_artifact_paths
+from netsentinel.replay import reset_replay_logs, resolve_replay_artifact_paths
 
 console = Console()
 
@@ -45,6 +45,8 @@ def main():
         eff_cef = resolved["cef_path"]
         eff_db = resolved["db_path"]
         eff_evidence = resolved["evidence_dir"]
+        if args.demo:
+            reset_replay_logs(eff_log, eff_cef, eff_db)
 
     daemon_cmd = [
         sys.executable, "-m", "netsentinel.daemon",

@@ -144,6 +144,20 @@ def resolve_replay_artifact_paths(
     }
 
 
+def reset_replay_logs(log_path: str, cef_path: str, db_path: str) -> None:
+    """Clear previous demo replay artifacts so `--demo` starts with a fresh timeline."""
+    for p in (log_path, cef_path, db_path, f"{db_path}-wal", f"{db_path}-shm"):
+        if not p:
+            continue
+        try:
+            if os.path.isfile(p):
+                os.unlink(p)
+        except OSError:
+            pass
+    parent = os.path.dirname(os.path.abspath(log_path)) or "."
+    os.makedirs(parent, exist_ok=True)
+
+
 def replay_pcaps(
     pcap_paths: Sequence[str],
     *,
@@ -166,6 +180,7 @@ def replay_pcaps(
     enable_console: bool = True,
     enable_notifications: bool = False,
     resolve_hostnames: bool = False,
+    reset_logs: bool = False,
 ) -> ReplaySummary:
     """Replay one or more .pcap files deterministically through NetSentinelDaemon without root."""
     if not pcap_paths:
@@ -185,6 +200,8 @@ def replay_pcaps(
         evidence_dir=evidence_dir,
         model_path=model_path,
     )
+    if reset_logs:
+        reset_replay_logs(paths["log_path"], paths["cef_path"], paths["db_path"])
 
     t0 = time.perf_counter()
     packets_processed = 0
@@ -287,6 +304,7 @@ def run_demo_replay(
     auto_block: bool = False,
     dry_run_ips: bool = True,
     enable_console: bool = True,
+    reset_logs: bool = True,
 ) -> ReplaySummary:
     """Generate and replay the bundled adversarial PCAP scenarios cleanly without root privileges."""
     if demo_dir is not None:
@@ -310,6 +328,7 @@ def run_demo_replay(
             auto_block=auto_block,
             dry_run_ips=dry_run_ips,
             enable_console=enable_console,
+            reset_logs=reset_logs,
         )
 
     with tempfile.TemporaryDirectory(prefix="netsentinel_demo_") as tmp_dir:
@@ -333,6 +352,7 @@ def run_demo_replay(
             auto_block=auto_block,
             dry_run_ips=dry_run_ips,
             enable_console=enable_console,
+            reset_logs=reset_logs,
         )
 
 
