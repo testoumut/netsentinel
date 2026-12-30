@@ -37,6 +37,7 @@ from netsentinel.modern_threats import C2BeaconTracker, detect_dns_tunneling
 from netsentinel.replay import resolve_replay_artifact_paths
 from netsentinel.rules import CustomRuleEngine
 from netsentinel.siem import SIEMExporter
+from netsentinel.tls_inspector import TLSAnomalyAnalyzer
 
 console = Console()
 
@@ -233,6 +234,7 @@ class SuricataEveIngestor:
             jittered_min_median_sec=self.policy.c2_jittered_min_median_sec,
             jittered_max_spread_ratio=self.policy.c2_jittered_max_spread_ratio,
         )
+        self.tls_analyzer = TLSAnomalyAnalyzer()
         self.ips = ActiveDefenseIPS(
             enabled=auto_block,
             block_ttl_sec=self.policy.ips_block_ttl_sec,
@@ -487,6 +489,19 @@ class SuricataEveIngestor:
                         cooldown_sec=60.0,
                         event_ts=event_ts,
                     )
+            for tf in self.tls_analyzer.analyze_suricata_tls(
+                src_ip, dest_ip, port_int, tls_obj, now_ts=event_ts
+            ):
+                self._emit_alert(
+                    tf["source"],
+                    tf["severity"],
+                    tf["mitre"],
+                    tf["reason"],
+                    cooldown_key=f"eve:{tf['cooldown_key']}",
+                    cooldown_sec=self.tls_analyzer.cooldown_sec,
+                    event_ts=event_ts,
+                    allow_auto_block=bool(tf.get("allow_auto_block", False)),
+                )
 
         # 2. Local Threat-Intel IOC matching across all EVE types
         if self.ioc_matcher.total_indicators > 0:

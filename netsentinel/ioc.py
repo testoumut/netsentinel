@@ -20,8 +20,9 @@ from typing import Any, Iterable
 logger = logging.getLogger("netsentinel.ioc")
 
 VALID_SEVERITIES = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
-VALID_IOC_TYPES = {"ip", "cidr", "domain", "sni", "ja3"}
+VALID_IOC_TYPES = {"ip", "cidr", "domain", "sni", "ja3", "ja4"}
 _JA3_RE = re.compile(r"^[0-9a-f]{32}$")
+_JA4_RE = re.compile(r"^[tq][0-9a-z]{4,10}_[0-9a-f]{12}_[0-9a-f]{12}$")
 _DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 MAX_COOLDOWN_KEYS = 10_000
 
@@ -62,6 +63,7 @@ class IOCMatcher:
         self.domains: dict[str, IOCRecord] = {}
         self.sni: dict[str, IOCRecord] = {}
         self.ja3: dict[str, IOCRecord] = {}
+        self.ja4: dict[str, IOCRecord] = {}
         self.malformed_entries: int = 0
         self.loaded_feeds: list[str] = []
         self._cooldowns: dict[tuple[str, str, str], float] = {}
@@ -75,6 +77,7 @@ class IOCMatcher:
             + len(self.domains)
             + len(self.sni)
             + len(self.ja3)
+            + len(self.ja4)
         )
 
     def add_indicator(
@@ -152,6 +155,15 @@ class IOCMatcher:
             self.ja3[h] = IOCRecord("ja3", h, threat_clean, mitre_clean, sev, source_clean)
             return True
 
+        if t == "ja4":
+            h = raw_val.lower()
+            if not _JA4_RE.match(h):
+                self.malformed_entries += 1
+                logger.warning("Skipping malformed JA4 IOC: %r", raw_val)
+                return False
+            self.ja4[h] = IOCRecord("ja4", h, threat_clean, mitre_clean, sev, source_clean)
+            return True
+
         self.malformed_entries += 1
         return False
 
@@ -172,6 +184,8 @@ class IOCMatcher:
             pass
         if _JA3_RE.match(tok.lower()):
             return "ja3"
+        if _JA4_RE.match(tok.lower()):
+            return "ja4"
         if _DOMAIN_RE.match(_normalize_domain(tok)):
             return "domain"
         return None
@@ -339,6 +353,11 @@ class IOCMatcher:
             return None
         return self.ja3.get(ja3_hash.strip().lower())
 
+    def match_ja4(self, ja4_val: str | None) -> IOCRecord | None:
+        if not ja4_val or not self.ja4:
+            return None
+        return self.ja4.get(ja4_val.strip().lower())
+
     def _allow_emit(self, actor_ip: str, rec: IOCRecord, now_ts: float, cooldown_sec: float | None = None) -> bool:
         cd = self.cooldown_sec if cooldown_sec is None else float(cooldown_sec)
         key = (actor_ip, rec.ioc_type, rec.value)
@@ -408,6 +427,12 @@ class IOCMatcher:
             rec_ja3 = self.match_ja3(str(ja3_val))
             if rec_ja3 is not None:
                 candidates.append(("ja3", str(ja3_val), rec_ja3))
+
+        ja4_val = event.get("tls_ja4") or tls_obj.get("ja4")
+        if ja4_val:
+            rec_ja4 = self.match_ja4(str(ja4_val))
+            if rec_ja4 is not None:
+                candidates.append(("ja4", str(ja4_val), rec_ja4))
 
         alerts: list[dict[str, Any]] = []
         for field_name, observed, rec in candidates:

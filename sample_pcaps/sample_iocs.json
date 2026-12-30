@@ -36,6 +36,13 @@
       "threat": "Lab Simulated Implant TLS JA3 Fingerprint",
       "mitre": "T1071.001",
       "severity": "HIGH"
+    },
+    {
+      "type": "ja4",
+      "value": "t12i020100_1a2b3c4d5e6f_7a8b9c0d1e2f",
+      "threat": "Lab Simulated Custom C2 TLS JA4 Fingerprint",
+      "mitre": "T1071.001",
+      "severity": "HIGH"
     }
   ]
 }

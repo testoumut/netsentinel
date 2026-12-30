@@ -51,6 +51,7 @@ from netsentinel.telemetry import (
     ResourceMonitor,
     dump_emergency_state,
 )
+from netsentinel.tls_inspector import TLSAnomalyAnalyzer, is_tls_client_hello_bytes
 
 console = Console()
 
@@ -406,6 +407,8 @@ class NetSentinelDaemon:
         all_rule_paths = list(resolved_policy.rule_paths) + list(rule_paths or [])
         if all_rule_paths:
             self.rule_engine.load_files(all_rule_paths)
+
+        self.tls_analyzer = TLSAnomalyAnalyzer()
 
         self.arp_table: dict[str, str] = {}
         self.ip_macs: dict[str, str] = {}
@@ -933,7 +936,27 @@ class NetSentinelDaemon:
                     now_ts=now_ts,
                 )
 
+            tls_hello = None
+            if is_tls_client_hello_bytes(tcp_payload):
+                tls_hello, tls_findings = self.tls_analyzer.analyze_payload(
+                    src_ip, dst_ip, dport, tcp_payload, now_ts=now_ts
+                )
+                for tf in tls_findings:
+                    self.emit_alert(
+                        tf["source"],
+                        tf["severity"],
+                        tf["mitre"],
+                        tf["reason"],
+                        cooldown_key=tf["cooldown_key"],
+                        cooldown_sec=int(self.tls_analyzer.cooldown_sec),
+                        now_ts=now_ts,
+                        allow_auto_block=bool(tf.get("allow_auto_block", False)),
+                    )
+
             if self.ioc_matcher.total_indicators > 0 or self.rule_engine.rules:
+                eff_sni = tls_hello.sni if tls_hello is not None else flow_rec.sni
+                eff_ja4 = tls_hello.ja4 if tls_hello is not None else flow_rec.ja4
+                eff_ja3 = tls_hello.ja3_hash if tls_hello is not None else None
                 pkt_event = {
                     "event_type": "packet",
                     "src_ip": src_ip,
@@ -944,8 +967,15 @@ class NetSentinelDaemon:
                     "dest_port": dport,
                     "proto": "TCP",
                     "length": len(pkt),
-                    "tls_sni": flow_rec.sni,
-                    "tls": {"sni": flow_rec.sni, "ja4": flow_rec.ja4},
+                    "tls_sni": eff_sni,
+                    "tls_ja3": eff_ja3,
+                    "tls_ja4": eff_ja4,
+                    "tls": {
+                        "sni": eff_sni,
+                        "ja4": eff_ja4,
+                        "ja3": {"hash": eff_ja3} if eff_ja3 else {},
+                        "version": tls_hello.version_label if tls_hello is not None else None,
+                    },
                 }
                 self._evaluate_ioc_and_rules(pkt_event, "packet", now_ts)
 

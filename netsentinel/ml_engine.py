@@ -562,7 +562,7 @@ class LiveMLEngine:
             }
 
         X_real = np.nan_to_num(np.array(samples, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
-        if real_count < 30:
+        if real_count < 30 and X_real.ndim == 2 and X_real.shape[1] == len(FEATURE_NAMES):
             syn_count = 100
             X_syn = self._generate_synthetic_normal(n_samples=syn_count)
             X_raw = np.vstack([X_real, X_syn])

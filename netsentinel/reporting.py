@@ -51,6 +51,7 @@ MITRE_CATALOG: dict[str, tuple[str, str]] = {
     "T1071.004": ("Command and Control", "DNS Tunneling / Covert Channel"),
     "T1095": ("Command and Control", "Non-Application Layer Protocol (ICMP Tunnel)"),
     "T1572": ("Command and Control", "Protocol Tunneling (Encrypted Proxy / Tunnel)"),
+    "T1573.002": ("Command and Control", "Encrypted Channel (Deprecated / Weak TLS)"),
     "T1219": ("Command and Control", "Remote Access Software (RMM)"),
     "T1567": ("Exfiltration", "Exfiltration Over Web Service (Asymmetric Flow)"),
     "T1498": ("Impact", "Network Denial of Service (SYN / UDP / Distributed Flood)"),
@@ -103,6 +104,10 @@ CONTAINMENT_PLAYBOOK: dict[str, str] = {
     "T1572": (
         "Block unauthorized tunneling/proxy domains (e.g., ngrok, trycloudflare, serveo) at the "
         "egress proxy/firewall and verify corporate remote-access policy compliance."
+    ),
+    "T1573": (
+        "Disable deprecated SSL 3.0 / TLS 1.0 / TLS 1.1 ciphers on internal services and investigate "
+        "hosts negotiating legacy or minimal TLS ClientHello fingerprints."
     ),
     "T1219": (
         "Verify whether observed RMM tools are IT-approved; block unauthorized RMM endpoints and "
