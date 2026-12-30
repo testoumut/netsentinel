@@ -1,6 +1,6 @@
 # NetSentinel
 
-**NetSentinel** (`v1.1.0`) is a locally-hosted, real-time Network Detection & Response (NDR) and Active Defense (IPS) engine built in Python. It runs **standalone** (Scapy packet capture / rootless PCAP replay), inside a **one-command non-root Docker Lab**, or in **10 Gbps+ Hybrid Sensor Mode** ingesting Suricata `eve.json` streams (`~81k events/sec`), combining stateful/behavioral detection, payload-free TLS `ClientHello` (JA3/JA4) encrypted-traffic inspection, local offline IOC threat intelligence, a safe declarative custom rule engine, a poisoning-resistant Dual-Signal Ensemble ML engine with FPR-constrained calibration & PSI/KS concept drift detection (validated on both controlled sweeps and the official 257k-flow UNSW-NB15 dataset), MITRE ATT&CK kill-chain correlation, validated policy profiles, operational telemetry & crash-state recovery, rotating SIEM CEF/Syslog export, Markdown/JSON Incident Report generation, thread-safe IPS blocking, and a 100% offline Web SOC console.
+**NetSentinel** (`v1.2.0`) is a locally-hosted, real-time Network Detection & Response (NDR) and Active Defense (IPS) engine built in Python with an optional zero-dependency **C++20 hot-path accelerator (`libnetsentinel_core`, `11.48M events/sec` zero-copy batch / `27.62x` speedup)** and transparent pure-Python fallback. It runs **standalone** (Scapy packet capture / rootless PCAP replay), inside a **one-command non-root Docker Lab** (pre-compiled C++20 `.so`), or in **10 Gbps+ Hybrid Sensor Mode** ingesting Suricata `eve.json` streams (`~81k events/sec`), combining stateful/behavioral detection, payload-free TLS `ClientHello` (JA3/JA4) encrypted-traffic inspection, local offline IOC threat intelligence, a safe declarative custom rule engine, a poisoning-resistant Dual-Signal Ensemble ML engine with FPR-constrained calibration & PSI/KS concept drift detection (validated on both controlled sweeps and the official 257k-flow UNSW-NB15 dataset), MITRE ATT&CK kill-chain correlation, validated policy profiles, operational telemetry & crash-state recovery, rotating SIEM CEF/Syslog export, Markdown/JSON Incident Report generation, thread-safe IPS blocking, and a 100% offline Web SOC console.
 
 > **Engineering & Research Documentation:** Read the system design in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), STRIDE analysis in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), empirical robustness note in [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md), and the submission-ready 2-column LaTeX research paper in [`docs/paper/netsentinel_paper.tex`](docs/paper/netsentinel_paper.tex) (reproducible via `benchmarks/research_eval.py` and `benchmarks/real_dataset_eval.py`).
 
@@ -9,6 +9,7 @@
 ```bash
 python3 -m venv venv
 ./venv/bin/pip install -e ".[dev]"
+make -C native   # optional: compile C++20 hot-path accelerator (auto-falls back to Python if absent)
 ```
 
 ### 1. One-Command Docker Lab & Suricata Sidecar (Zero `sudo` / Non-Root)
@@ -63,6 +64,7 @@ Decouple capture from Python by feeding Suricata `eve.json` (`alert`, `dns`, `fl
 
 ## Key Capabilities
 
+- **Native C++20 Hot-Path Accelerator (`native/` + `netsentinel/native_bridge.py`):** Zero-dependency standard C++20 shared library (`-std=c++20 -O3 -Wall -Wextra -Werror`, ASan/UBSan-verified) with flat backward-shift LRU hash maps, generation-stamped sets, Welford online flow features, and GIL-free zero-copy NumPy batch ingestion (`11,476,400 events/sec`, `27.62x` vs. pure Python; `6.61x` Shannon entropy speedup lifting live `stress_test.py` to `64,199 events/sec`), plus exact-parity automatic pure-Python fallback and `/api/system-health` backend telemetry.
 - **Suricata `eve.json` Hybrid Ingestor (`netsentinel/suricata.py`):** High-throughput NDJSON ingestion (`80,947 events/sec` measured on 10k mixed events with IOC + custom rules active), parsing `alert`, `dns`, `flow`, `tls`, and `http` with original ISO-8601 timestamp correlation, malformed-line resilience, and live `--follow` inode-rotation/copytruncate handling.
 - **Encrypted Traffic TLS `ClientHello` (JA3 / JA4) Inspector (`netsentinel/tls_inspector.py`):** Pure-Python RFC 5246/8446 parser gated on an O(1) 3-byte hot-path check (`0x16/0x03/0x01`), computing GREASE-stripped canonical JA3 and structured JA4 fingerprints across both Scapy TCP payloads and Suricata `eve.json` `tls` events—flagging JA3/JA4/SNI IOCs, deprecated TLS 1.0/1.1 (`T1573.002`), IP-literal/missing external SNI, and minimal `<3`-cipher C2 implants (`T1071.001`) without MITM decryption.
 - **Local Offline IOC Threat-Intel Engine (`netsentinel/ioc.py`):** Zero-API-key matching against JSON, CSV, and TXT feeds (or directories) via `--ioc-feed`: O(1) IPv4/IPv6, JA3, & JA4 lookups, CIDR subnet matching, exact + parent-domain suffix matching (zero substring false-matches), malformed-entry tolerance, and bounded per-`(src_ip, indicator)` cooldowns.
@@ -124,9 +126,11 @@ sudo ./venv/bin/python -m netsentinel.run -i en0 \
   --ioc-feed sample_pcaps/sample_iocs.json \
   --rules sample_pcaps/sample_rules.json
 
-# 3. Full 88-test verification suite (88.20% active coverage), stress & soak benchmarks (rootless)
+# 3. Full 93-test verification suite (89.20% active coverage), C++20 ASan/UBSan, stress & soak benchmarks (rootless)
+make -C native && make -C native test-asan
 ./venv/bin/pytest -v
 ./venv/bin/python -m py_compile netsentinel/*.py benchmarks/*.py tests/*.py sample_pcaps/*.py
+./venv/bin/python benchmarks/native_vs_python_bench.py --events 500000 --runs 3
 ./venv/bin/python benchmarks/stress_test.py
 ./venv/bin/python benchmarks/soak_test.py --events 250000 --duration 65
 ./venv/bin/python benchmarks/real_dataset_eval.py --seeds 5  # requires UNSW-NB15 CSVs in data/real/
@@ -144,5 +148,5 @@ sudo ./venv/bin/python -m netsentinel.run -i en0 \
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Component topology, packet/EVE pipelines, threading/IPC boundaries, ML/drift engine, and performance invariants.
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — Full STRIDE threat matrix, attack surface analysis, adversarial ML/evasion limits, and risk mitigations.
 - [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md) — Mathematical formulation and leakage-free empirical studies (controlled 10-seed 5D sweeps + 5-seed real-world UNSW-NB15 poisoning, per-category, LOCO, and natural drift validation).
-- [`EVALUATION.md`](EVALUATION.md) — Measured UNSW-NB15 results, 250k-event soak test, 10-seed ML benchmarks, Suricata `eve.json` throughput (`80,947 events/sec`), CIC-IDS2017 evaluations, adversarial PCAP delta, and core throughput (`48,969 events/sec`, `11.10 MB` RAM).
+- [`EVALUATION.md`](EVALUATION.md) — Measured C++20 vs. Python benchmark (`11.48M events/sec` batch, `27.62x`), UNSW-NB15 results, 250k-event soak test, 10-seed ML benchmarks, Suricata `eve.json` throughput (`80,947 events/sec`), CIC-IDS2017 evaluations, adversarial PCAP delta, and core throughput (`64,199 events/sec`, `11.13 MB` RAM).
 - [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md) — Live Kali Linux -> macOS validation results and SIEM CEF samples.

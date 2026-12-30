@@ -1,6 +1,24 @@
-# NetSentinel v1.1.0 Evaluation, Real-World UNSW-NB15, Soak & Research Report
+# NetSentinel v1.2.0 Evaluation, Native C++20, UNSW-NB15, Soak & Research Report
 
-All metrics below are directly measured on the `v1.1.0` codebase (`88/88` passing tests in `pytest -v`, `88.20%` active production line coverage, `0` static audit issues, Python 3.12, macOS/Darwin). For full systems design, STRIDE analysis, ML derivations, and the submission-ready LaTeX manuscript, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md), and [`docs/paper/netsentinel_paper.tex`](docs/paper/netsentinel_paper.tex).
+All metrics below are directly measured on the `v1.2.0` codebase (`93/93` passing tests in `pytest -v`, `89.20%` active production line coverage, `0` static audit issues, `0` C++20 compiler warnings, `0` ASan/UBSan errors, Python 3.12, macOS/Darwin arm64). For full systems design, STRIDE analysis, ML derivations, and the submission-ready LaTeX manuscript, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`docs/RESEARCH_NOTE.md`](docs/RESEARCH_NOTE.md), and [`docs/paper/netsentinel_paper.tex`](docs/paper/netsentinel_paper.tex).
+
+## 0. `v1.2.0` Native C++20 Hot-Path Acceleration & Python vs. C++20 Study (`benchmarks/native_vs_python_bench.py`)
+
+Measured on `500,000` deterministic mixed TCP/UDP events (scans, floods, LRU evictions, Welford online IAT variance, and 8 flow features per event) and `100,000` mixed DNS/ICMP payload buffers across `3` warmup-excluded runs (`Darwin arm64`, Apple Clang 16 `-std=c++20 -O3 -fPIC -Wall -Wextra -Werror`; raw artifact: [`benchmarks/results/v120_native_bench.json`](benchmarks/results/v120_native_bench.json); figure: [`docs/figures/native_vs_python_throughput.png`](docs/figures/native_vs_python_throughput.png)):
+
+| Workload / Backend | Mean Throughput (`± std`) | Elapsed (`s`) | Speedup vs. Python | Parity & Latency Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **500k Events — Pure Python Reference** | `415,498.0 ± 7,059.2 events/sec` | `1.2036 ± 0.0204` | `1.00x` | Baseline (`1,999` sweep, `299` dist-scan, `17,778` evictions) |
+| **500k Events — C++20 Single-Event FFI** | `378,650.4 ± 1,652.7 events/sec` | `1.3205 ± 0.0058` | **`0.91x`** | Honest per-call `ctypes` FFI marshaling overhead (`~2.6 µs/call`) |
+| **500k Events — C++20 Zero-Copy Batch** | **`11,476,400.1 ± 19,181.8 events/sec`** | **`0.0436 ± 0.0001`** | **`27.62x`** | Exact alert flags, `max_diff=6.94e-18`; 10k-chunk `P50=0.77 ms`, `P99=3.03 ms` |
+| **100k Payloads — Python `Counter + log2`** | `160,623.8 ± 666.9 bufs/sec` | `0.6226 ± 0.0026` | `1.00x` | Mixed 32B–48B DNS + 160B encrypted/ICMP payloads |
+| **100k Payloads — C++20 Single-Call FFI** | **`1,062,216.3 ± 12,672.8 bufs/sec`** | `0.0942 ± 0.0011` | **`6.61x`** | Stack 256-bin histogram (zero heap alloc); accelerates live `stress_test.py` |
+| **100k Payloads — C++20 Batch FFI** | **`1,068,522.8 ± 28,616.2 bufs/sec`** | `0.0936 ± 0.0025` | **`6.65x`** | Exact entropy parity (`< 1e-12`) |
+
+- **ASan + UBSan Hardening (`make -C native test-asan`):** `0` compiler warnings (`-Wall -Wextra -Werror`) and `0` AddressSanitizer / UndefinedBehaviorSanitizer errors across null/NaN/Inf ABI guards, Welford variance checks, detector parity checks, and a **100,000-unique-IP flood storm** (`active_sources=512/512`, `source_evictions=99,488`, `active_targets=128/128`, `target_evictions=99,872`).
+- **Python Fallback & Coverage:** `netsentinel/native_bridge.py` achieves **`98.12%`** active line coverage across both `cpp20` and `python` fallback paths; `/api/system-health` exposes `"accelerator_backend": "cpp20" | "python"` and live native counters.
+
+---
 
 ## 1. `v1.1.0` Real-World UNSW-NB15 Validation & Encrypted TLS (JA3/JA4) Inspection
 
@@ -131,7 +149,7 @@ Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remain
 
 ## 7. Core Engine Throughput & Concurrency Stress (`benchmarks/stress_test.py`)
 
-- **Core Multi-Detector Engine Throughput (`v1.1.0`):** `50,000` events in `1.02 s` (**`48,969 events/sec`**), peak traced RAM **`11.10 MB`** (`current: 11.06 MB`) — zero hot-path overhead from `v0.8.0`–`v1.1.0` ML/drift, TLS `ClientHello` gating, telemetry, or Web SOC upgrades.
+- **Core Multi-Detector Engine Throughput (`v1.2.0`):** `50,000` events in `0.78 s` (**`64,199 events/sec`**, up `+31.1%` from `v1.1.0`'s `48,969 events/sec` via C++20 `ns_shannon_entropy` acceleration), peak traced RAM **`11.13 MB`** (`current: 11.08 MB`).
 - **Concurrency & Crash Resilience:** Simultaneous queue saturation + disk spillover, 6-writer vs 3-drainer IPS command race + mid-drain crash recovery, real `SIGTERM`/`SIGINT` subprocess drain, and 15,000-flow `FlowTable` churn all verified via `pytest`.
 
 ---
@@ -139,6 +157,10 @@ Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remain
 ## 8. Reproduction Commands
 
 ```bash
+# Build & sanitize native C++20 hot-path core + run Python vs. C++20 throughput study
+make -C native clean && make -C native && make -C native test-asan
+./venv/bin/python benchmarks/native_vs_python_bench.py --events 500000 --runs 3
+
 # Real-world UNSW-NB15 leakage-free evaluation (5 seeds, requires official CSVs in data/real/)
 ./venv/bin/python benchmarks/real_dataset_eval.py --seeds 5
 
@@ -155,7 +177,7 @@ Five deterministic PCAP scenarios (14 labeled attacks: 11 in-envelope + 3 remain
 ./venv/bin/python -m netsentinel.replay --demo
 ./venv/bin/python -m netsentinel.reporting --alerts logs/replay/alerts.jsonl --format md --out incident_report.md
 
-# Full automated test suite (88 tests, rootless, 88.20% active production line coverage)
+# Full automated test suite (93 tests, rootless, 89.20% active production line coverage)
 ./venv/bin/pytest -v
 
 # Core engine throughput & 250k-event continuous memory soak test

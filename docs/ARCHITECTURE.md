@@ -1,4 +1,4 @@
-# NetSentinel `v1.0.0` Systems Architecture
+# NetSentinel `v1.2.0` Systems Architecture
 
 ## 1. System Overview & Component Topology
 
@@ -105,6 +105,12 @@ Packet Arrival (Scapy / PCAP)
 ### 2.2 Suricata `eve.json` Hybrid Path (`SuricataEveIngestor`)
 For 10 Gbps+ links where Python packet capture is inappropriate, Suricata handles wire-rate packet capture in C/Rust and writes NDJSON records (`alert`, `dns`, `flow`, `tls`, `http`) to `eve.json`. `SuricataEveIngestor` parses lines at **`~80,947 events/sec`** (measured on 10k mixed events with IOC + Custom Rules active), preserves original Suricata ISO-8601 timestamps for deterministic kill-chain & C2 interval correlation, and handles live `--follow` log rotation (both inode swap and copytruncate shrink) without root privileges.
 
+### 2.3 Native C++20 Hot-Path Accelerator (`native/` + `netsentinel/native_bridge.py`)
+To eliminate Python interpreter and object-allocation overhead on high-volume flow tracking and payload entropy computation without adding third-party C++ build dependencies (no Boost, no pybind11), `v1.2.0` introduces a portable standard C++20 core (`native/netsentinel_core.hpp`, `native/netsentinel_core.cpp`) exposed over an ABI-versioned `extern "C"` boundary loaded via Python's stdlib `ctypes.CDLL`:
+- **Zero-Allocation Hot-Path Containers:** Pre-allocated flat open-addressing hash tables (`BoundedLruTable`) using Knuth backward-shift deletion (zero tombstones, O(1) lookup/eviction) paired with generation-stamped per-source/per-target sets (`BoundedGenSet`, O(1) window resets without `memset`).
+- **Exact ABI & Zero-Copy Batch Handoff:** Fixed 32-byte `ns_event_t` POD records match NumPy's `EVENT_DTYPE` byte-for-byte (`static_assert(sizeof(ns_event_t) == 32)`). `ns_ingest_batch` releases Python's GIL and processes contiguous NumPy buffers directly at **`11.48M events/sec`** (`27.62x` vs. pure Python, `P50 = 0.77 ms` per 10k-event micro-batch, `max_feature_abs_diff = 6.94e-18`), computing port-sweep (`T1046`), SYN-flood (`T1498`), distributed slow-scan (`T1595.001`), and 8 Welford online flow features simultaneously.
+- **Zero-Alloc Utilities & Transparent Fallback:** Stack-allocated 256-bin `ns_shannon_entropy` (`1.06M bufs/sec`, `6.61x` single-call speedup) lifts live `benchmarks/stress_test.py` from `48.9k` to **`64,199 events/sec`**. When the shared library is absent or `backend="python"` is selected, `NativeCoreEngine` falls back transparently to an exact-parity `_PythonCoreBackend`. Active backend identity (`"cpp20"` or `"python"`) and eviction/event counters are surfaced via `/api/system-health`.
+
 ---
 
 ## 3. Threading, Concurrency & IPC Architecture
@@ -144,10 +150,11 @@ Detailed mathematical formulations and 10-seed empirical validations are publish
 
 ## 5. Performance & Memory Invariants
 
-| Invariant | Enforcement Mechanism | Verified Measurement (`v1.0.0`) |
+| Invariant | Enforcement Mechanism | Verified Measurement (`v1.2.0`) |
 | :--- | :--- | :--- |
-| **Core Multi-Detector Throughput** | Single-writer hot path, $O(1)$ dict/deque trackers, off-path I/O | `>= 47,000 events/sec` (`benchmarks/stress_test.py`) |
+| **Native C++20 Zero-Copy Batch** | `libnetsentinel_core` flat LRU + GIL-free `ctypes` NumPy batch | **`11,476,400 events/sec`** (`27.62x` vs. Python, `P50 = 0.77 ms / 10k`) |
+| **Core Multi-Detector Throughput** | Single-writer hot path, C++20 Shannon entropy (`6.61x`), off-path I/O | **`64,199 events/sec`** (`benchmarks/stress_test.py`, `11.13 MB` RAM) |
 | **Suricata `eve.json` Hybrid Throughput** | Streaming NDJSON parser + O(1) IOC hash sets + compiled regex rules | `~80,947 events/sec` (`10k` mixed EVE + IOC + rules) |
-| **Bounded State Memory** | `FlowTable(max_flows=5000)`, `_cap_map(5000)`, `deque(maxlen=...)`, rotating logs (`10 MiB x 5`), `tail_jsonl` (4 MiB read cap) | `11.10 MB` peak traced RAM (stress test); post-GC soak delta `<= 1.5 MB` over `250k+` events |
+| **Bounded State Memory** | `BoundedLruTable`, `FlowTable(5000)`, `_cap_map(5000)`, rotating logs (`10 MiB x 5`), `tail_jsonl` | `11.13 MB` peak traced RAM (stress test); ASan/UBSan verified on 100k-IP storm; post-GC soak delta `+0.74 MB` over `250k` events |
 | **Ingress Backpressure** | `BoundedPacketQueue(maxsize=10,000)`, `alert_queue(500)`, `ips_queue(200)` + disk spillover | Deterministic load shedding with drop counters under flood bursts |
 | **Offline Web SOC Latency** | Zero external CDNs, bounded tail reads, pre-aggregated `ml_status.json` | Report generation `~28 ms` (Markdown & JSON) |
