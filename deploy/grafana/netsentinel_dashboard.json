@@ -1,0 +1,203 @@
+{
+  "uid": "netsentinel-soc-v1",
+  "title": "NetSentinel NDR & Active Defense",
+  "description": "Real-time alerting, MITRE ATT&CK detections, concept drift health, memory bounds, and C++20 native core telemetry for NetSentinel.",
+  "tags": ["netsentinel", "ndr", "security", "prometheus"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "editable": true,
+  "style": "dark",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Prometheus",
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Alert Rate by Severity",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (severity) (rate(netsentinel_alerts_total[5m]))",
+          "legendFormat": "{{severity}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 2,
+      "type": "bargauge",
+      "title": "Top MITRE ATT&CK Techniques",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "topk(10, sum by (mitre_id) (netsentinel_alerts_total))",
+          "legendFormat": "{{mitre_id}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Correlated Kill-Chains",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "netsentinel_killchains_total",
+          "legendFormat": "Kill-Chains"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Unique Offending Sources",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "netsentinel_unique_sources",
+          "legendFormat": "Sources"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Concept Drift Status Code",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "netsentinel_drift_status_code",
+          "legendFormat": "Status"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "-1": { "text": "Unavailable", "color": "text" },
+                "0": { "text": "Stable", "color": "green" },
+                "1": { "text": "Moderate Drift", "color": "orange" },
+                "2": { "text": "Severe Drift", "color": "red" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Native C++20 Accelerator Active",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "netsentinel_native_backend_active{backend=\"cpp20\"}",
+          "legendFormat": "C++20"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Concept Drift (PSI & KS Trajectory)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "netsentinel_drift_max_psi",
+          "legendFormat": "Max PSI"
+        },
+        {
+          "refId": "B",
+          "expr": "netsentinel_drift_max_ks",
+          "legendFormat": "Max KS"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Process Memory Footprint (RSS & Heap)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "netsentinel_process_rss_bytes",
+          "legendFormat": "Process RSS"
+        },
+        {
+          "refId": "B",
+          "expr": "netsentinel_heap_bytes",
+          "legendFormat": "Traced Heap"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Native Core Throughput & Bounded Backpressure",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(netsentinel_native_events_processed_total[5m])",
+          "legendFormat": "Native Events/s"
+        },
+        {
+          "refId": "B",
+          "expr": "netsentinel_native_evictions_total",
+          "legendFormat": "LRU Evictions"
+        },
+        {
+          "refId": "C",
+          "expr": "netsentinel_queue_dropped_total",
+          "legendFormat": "Queue Drops"
+        }
+      ]
+    }
+  ]
+}

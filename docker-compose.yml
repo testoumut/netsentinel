@@ -75,6 +75,20 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  netsentinel-prometheus:
+    profiles:
+      - monitoring
+    image: prom/prometheus:v2.55.1
+    container_name: netsentinel-prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ${NETSENTINEL_PROM_KEY_FILE:-/dev/null}:/etc/prometheus/netsentinel_api_key:ro
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
 volumes:
   netsentinel_demo_logs:
   netsentinel_sidecar_logs:
