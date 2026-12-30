@@ -4,6 +4,9 @@ from collections import Counter, defaultdict, deque
 
 
 
+from netsentinel.native_bridge import fast_shannon_entropy
+
+
 MAX_TRACKED_KEYS = 5000
 
 
@@ -14,9 +17,13 @@ def _cap_dict(d: dict, max_keys: int = MAX_TRACKED_KEYS) -> None:
 
 
 def shannon_entropy(data: str | bytes) -> float:
-    """Calculate Shannon entropy of a string or bytes (higher = more random/encrypted)."""
+    """Calculate Shannon entropy of a string or bytes (C++20 accelerated when available)."""
     if not data:
         return 0.0
+    if isinstance(data, bytes):
+        return fast_shannon_entropy(data)
+    if data.isascii():
+        return fast_shannon_entropy(data)
     counts = Counter(data)
     length = len(data)
     return -sum((c / length) * math.log2(c / length) for c in counts.values())

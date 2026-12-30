@@ -9,6 +9,7 @@ import uvicorn
 from netsentinel import __version__
 from netsentinel.ips import enqueue_ips_command
 from netsentinel.log_utils import DEFAULT_MAX_TAIL_READ_BYTES, tail_jsonl
+from netsentinel.native_bridge import get_native_accelerator_info
 from netsentinel.reporting import (
     IncidentReportGenerator,
     build_mitre_matrix,
@@ -159,9 +160,27 @@ def get_ml_status(x_api_key: str | None = Header(default=None)):
 
 @app.get("/api/system-health")
 def get_system_health(x_api_key: str | None = Header(default=None)):
-    """Authenticated operational resource snapshot for the Web SOC process."""
+    """Authenticated operational resource and native accelerator snapshot for the Web SOC."""
     require_auth(x_api_key)
-    return WEB_RESOURCE_MONITOR.snapshot()
+    accel = get_native_accelerator_info()
+    ml_path = _resolve_ml_status_path()
+    native_counters: dict = dict(accel)
+    backend_name = str(accel["accelerator_backend"])
+    if ml_path and os.path.isfile(ml_path):
+        try:
+            with open(ml_path, "r", encoding="utf-8") as f:
+                raw_status = json.load(f)
+            if isinstance(raw_status, dict):
+                if isinstance(raw_status.get("native_core"), dict):
+                    native_counters.update(raw_status["native_core"])
+                if raw_status.get("accelerator_backend"):
+                    backend_name = str(raw_status["accelerator_backend"])
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+    return WEB_RESOURCE_MONITOR.snapshot(
+        accelerator_backend=backend_name,
+        native_core=native_counters,
+    )
 
 
 @app.get("/api/report")

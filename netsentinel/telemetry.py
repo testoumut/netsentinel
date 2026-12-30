@@ -20,6 +20,8 @@ import traceback
 import tracemalloc
 from typing import Any, Callable, Sequence
 
+from netsentinel.native_bridge import get_native_accelerator_info
+
 DEFAULT_PACKET_QUEUE_MAXSIZE = 10_000
 DEFAULT_CRASH_STATE_FILENAME = "netsentinel_crash_state.json"
 
@@ -156,9 +158,14 @@ class ResourceMonitor:
         *,
         queues: dict[str, int] | None = None,
         counters: dict[str, int] | None = None,
+        accelerator_backend: str | None = None,
+        native_core: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         heap_cur, heap_peak = self.heap_mb()
         times = os.times()
+        accel_info = get_native_accelerator_info()
+        backend_name = accelerator_backend or str(accel_info["accelerator_backend"])
+        native_payload = dict(native_core) if native_core is not None else dict(accel_info)
         return {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "uptime_sec": round(max(0.0, time.time() - self._started_ts), 2),
@@ -168,6 +175,8 @@ class ResourceMonitor:
             "thread_count": threading.active_count(),
             "load_avg": get_load_average(),
             "process_cpu_sec": round(float(times.user + times.system), 3),
+            "accelerator_backend": backend_name,
+            "native_core": native_payload,
             "queues": dict(queues or {}),
             "counters": dict(counters or {}),
             "latency": self.latency_percentiles(),

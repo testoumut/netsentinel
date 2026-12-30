@@ -42,6 +42,7 @@ from netsentinel.log_utils import (
     DEFAULT_MAX_LOG_BYTES,
     append_rotating_line,
 )
+from netsentinel.native_bridge import PROTO_TCP, PROTO_UDP, NativeCoreEngine
 from netsentinel.rules import CustomRuleEngine
 from netsentinel.telemetry import (
     DEFAULT_CRASH_STATE_FILENAME,
@@ -51,7 +52,7 @@ from netsentinel.telemetry import (
     ResourceMonitor,
     dump_emergency_state,
 )
-from netsentinel.tls_inspector import TLSAnomalyAnalyzer, is_tls_client_hello_bytes
+from netsentinel.tls_inspector import TLSAnomalyAnalyzer
 
 console = Console()
 
@@ -269,6 +270,7 @@ class NetSentinelDaemon:
         flow_exfil_bytes_threshold: int | None = None,
         flow_exfil_ratio_threshold: float | None = None,
         flow_idle_timeout_sec: float | None = None,
+        native_backend: str = "auto",
         stop_event: threading.Event | None = None,
         start_workers: bool = True,
     ):
@@ -409,6 +411,17 @@ class NetSentinelDaemon:
             self.rule_engine.load_files(all_rule_paths)
 
         self.tls_analyzer = TLSAnomalyAnalyzer()
+        self.native_core = NativeCoreEngine(
+            backend=native_backend,
+            port_sweep_threshold=self.port_threshold,
+            syn_flood_threshold=resolved_policy.syn_flood_threshold,
+            dist_min_sources=resolved_policy.dist_slow_scan_min_sources,
+            dist_min_unique_ports=resolved_policy.dist_slow_scan_min_ports,
+            dist_max_pkt_size=resolved_policy.dist_slow_scan_max_pkt_size,
+            window_sec=float(self.window_sec),
+            syn_window_sec=float(resolved_policy.flood_window_sec),
+            dist_window_sec=float(resolved_policy.dist_slow_scan_window_sec),
+        )
 
         self.arp_table: dict[str, str] = {}
         self.ip_macs: dict[str, str] = {}
@@ -482,6 +495,8 @@ class NetSentinelDaemon:
             "calibration_source": self.ml_engine.metadata.get("calibration_source", "unknown"),
             "ioc_indicators": self.ioc_matcher.total_indicators,
             "custom_rules": len(self.rule_engine.rules),
+            "accelerator_backend": self.native_core.backend,
+            "native_core": self.native_core.stats(),
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
             "drift": drift_payload,
         }
@@ -896,6 +911,9 @@ class NetSentinelDaemon:
                 _cap_map(self.ip_macs)
                 self.ip_macs[src_ip] = pkt[Ether].src
             is_uflood, reason = self.flood_tracker.record_and_check(src_ip, "UDP", dport, now_ts)
+            self.native_core.ingest_event(
+                now_ts, src_ip, pkt[IP].dst, int(pkt[UDP].sport), dport, len(pkt), PROTO_UDP, 0
+            )
             if is_uflood:
                 self.emit_alert(
                     src_ip,
@@ -922,6 +940,9 @@ class NetSentinelDaemon:
             dport = int(pkt[TCP].dport)
             flags = int(pkt[TCP].flags)
             tcp_payload = bytes(pkt[Raw].load) if pkt.haslayer(Raw) else b""
+            self.native_core.ingest_event(
+                now_ts, src_ip, dst_ip, sport, dport, len(pkt), PROTO_TCP, flags
+            )
             flow_rec, flow_alerts = self.flow_table.update(
                 src_ip, dst_ip, sport, dport, "TCP", len(pkt), now_ts, tcp_payload
             )
@@ -937,7 +958,7 @@ class NetSentinelDaemon:
                 )
 
             tls_hello = None
-            if is_tls_client_hello_bytes(tcp_payload):
+            if tcp_payload and self.native_core.is_tls_client_hello(tcp_payload):
                 tls_hello, tls_findings = self.tls_analyzer.analyze_payload(
                     src_ip, dst_ip, dport, tcp_payload, now_ts=now_ts
                 )
@@ -1108,8 +1129,9 @@ class NetSentinelDaemon:
         return self.packet_queue.put_nowait_safe(pkt)
 
     def health_snapshot(self) -> dict:
-        """Return operational resource, thread, queue depth, and drop telemetry."""
+        """Return operational resource, thread, queue depth, accelerator, and drop telemetry."""
         pq_stats = self.packet_queue.stats()
+        native_stats = self.native_core.stats()
         return self.resource_monitor.snapshot(
             queues={
                 "packet_queue": pq_stats["size"],
@@ -1122,7 +1144,10 @@ class NetSentinelDaemon:
                 "dropped_alerts": self.dropped_alerts,
                 "spilled_ips_commands": self.spilled_ips_commands,
                 "active_flows": len(self.flow_table.flows),
+                "native_events_processed": native_stats["events_processed"],
             },
+            accelerator_backend=self.native_core.backend,
+            native_core=native_stats,
         )
 
     def dump_crash_state(self, reason: str = "shutdown", exc: BaseException | None = None) -> str | None:
@@ -1168,6 +1193,7 @@ class NetSentinelDaemon:
             self._persist_ml_status()
             if dump_state or exc is not None or reason.startswith("signal:SIGTERM"):
                 self.dump_crash_state(reason=reason, exc=exc)
+            self.native_core.close()
 
 
 def run_daemon(
