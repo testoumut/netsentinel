@@ -18,3 +18,9 @@ benchmarks/data
 benchmarks/results
 docs/figures
 tests
+data/real
+native/*.dylib
+native/*.so
+native/*.o
+native/test_native_core*
+native/*.dSYM

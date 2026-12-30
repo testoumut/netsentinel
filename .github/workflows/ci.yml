@@ -8,6 +8,19 @@ on:
     branches: ["main"]
 
 jobs:
+  native-cpp-asan:
+    name: Native C++20 Build & ASan/UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install g++ and make
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends g++ make
+      - name: Build libnetsentinel_core.so and run ASan/UBSan suite
+        run: |
+          make -C native clean
+          make -C native
+          make -C native test-asan
+
   lint-and-security:
     name: Lint & Security Audit
     runs-on: ubuntu-latest
@@ -34,7 +47,7 @@ jobs:
   test-and-coverage:
     name: Test & Coverage (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    needs: lint-and-security
+    needs: [lint-and-security, native-cpp-asan]
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +58,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Build native C++20 core shared library
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends g++ make
+          make -C native
       - name: Install package with dev dependencies
         run: |
           python -m pip install --upgrade pip
@@ -61,7 +78,7 @@ jobs:
   docker-build-and-verify:
     name: Docker Build & Smoke Verification
     runs-on: ubuntu-latest
-    needs: lint-and-security
+    needs: [lint-and-security, native-cpp-asan]
     steps:
       - uses: actions/checkout@v4
       - name: Validate docker-compose configurations

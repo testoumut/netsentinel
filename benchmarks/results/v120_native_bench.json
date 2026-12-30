@@ -1,0 +1,121 @@
+{
+  "meta": {
+    "version": "1.2.0",
+    "timestamp_utc": "2026-12-30T01:10:20.760753+00:00",
+    "platform": "Darwin arm64",
+    "python_version": "3.12.7",
+    "n_events": 500000,
+    "n_entropy_buffers": 100000,
+    "runs_per_mode": 3,
+    "peak_rss_mb": 358.516,
+    "parity_verified": true,
+    "max_feature_abs_diff": 6.938893903907228e-18,
+    "figure_written": "docs/figures/native_vs_python_throughput.png"
+  },
+  "event_ingestion": {
+    "python_reference": {
+      "elapsed_sec": {
+        "mean": 1.2036,
+        "std": 0.0204
+      },
+      "throughput_eps": {
+        "mean": 415498.0,
+        "std": 7059.2
+      },
+      "speedup_vs_python": 1.0,
+      "stats": {
+        "events_processed": 500000,
+        "port_sweep_alerts": 1999,
+        "syn_flood_alerts": 0,
+        "dist_slow_scan_alerts": 299,
+        "source_evictions": 17778,
+        "target_evictions": 0,
+        "active_sources": 4096,
+        "active_targets": 299,
+        "max_sources_cap": 4096,
+        "max_targets_cap": 1024,
+        "backend": "python",
+        "abi_version": 1,
+        "lib_path": null
+      }
+    },
+    "cpp20_single_event_ffi": {
+      "elapsed_sec": {
+        "mean": 1.3205,
+        "std": 0.0058
+      },
+      "throughput_eps": {
+        "mean": 378650.4,
+        "std": 1652.7
+      },
+      "speedup_vs_python": 0.91
+    },
+    "cpp20_zero_copy_batch": {
+      "elapsed_sec": {
+        "mean": 0.0436,
+        "std": 0.0001
+      },
+      "throughput_eps": {
+        "mean": 11476400.1,
+        "std": 19181.8
+      },
+      "speedup_vs_python": 27.62,
+      "microbatch_latency_ms": {
+        "chunk_size": 10000,
+        "p50_ms": 0.7699,
+        "p90_ms": 1.2129,
+        "p99_ms": 3.0321
+      },
+      "stats": {
+        "backend": "cpp20",
+        "abi_version": 1,
+        "lib_path": "/Users/umutyildirim/netsentinel/native/libnetsentinel_core.dylib",
+        "events_processed": 500000,
+        "port_sweep_alerts": 1999,
+        "syn_flood_alerts": 0,
+        "dist_slow_scan_alerts": 299,
+        "source_evictions": 17778,
+        "target_evictions": 0,
+        "active_sources": 4096,
+        "active_targets": 299,
+        "max_sources_cap": 4096,
+        "max_targets_cap": 1024
+      }
+    }
+  },
+  "shannon_entropy": {
+    "python_counter": {
+      "elapsed_sec": {
+        "mean": 0.6226,
+        "std": 0.0026
+      },
+      "throughput_bps": {
+        "mean": 160623.8,
+        "std": 666.9
+      },
+      "speedup_vs_python": 1.0
+    },
+    "cpp20_single_call": {
+      "elapsed_sec": {
+        "mean": 0.0942,
+        "std": 0.0011
+      },
+      "throughput_bps": {
+        "mean": 1062216.3,
+        "std": 12672.8
+      },
+      "speedup_vs_python": 6.61
+    },
+    "cpp20_batch": {
+      "elapsed_sec": {
+        "mean": 0.0936,
+        "std": 0.0025
+      },
+      "throughput_bps": {
+        "mean": 1068522.8,
+        "std": 28616.2
+      },
+      "speedup_vs_python": 6.65
+    }
+  }
+}

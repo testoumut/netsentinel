@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# --- Stage 1: Build wheels without polluting runtime layer ---
+# --- Stage 1: Build wheels and C++20 core without polluting runtime layer ---
 FROM python:3.12-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -9,10 +9,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends g++ make \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY pyproject.toml README.md ./
 COPY netsentinel ./netsentinel
+COPY native ./native
 
-RUN pip wheel --no-cache-dir --wheel-dir /wheels .
+RUN make -C native clean \
+    && make -C native \
+    && pip wheel --no-cache-dir --wheel-dir /wheels .
 
 # --- Stage 2: Minimal hardened non-root runtime ---
 FROM python:3.12-slim AS runtime
@@ -21,11 +28,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     NETSENTINEL_WEB_HOST=0.0.0.0 \
-    NETSENTINEL_WEB_PORT=8000
+    NETSENTINEL_WEB_PORT=8000 \
+    NETSENTINEL_NATIVE_LIB=/app/native/libnetsentinel_core.so
 
 WORKDIR /app
 
 COPY --from=builder /wheels /wheels
+COPY --from=builder /build/native/libnetsentinel_core.so /app/native/libnetsentinel_core.so
 RUN pip install --no-cache-dir --no-index --find-links=/wheels netsentinel \
     && rm -rf /wheels
 
