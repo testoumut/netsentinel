@@ -1,6 +1,6 @@
 # Empirical Robustness, FPR-Constrained Operating-Point Optimization, and Concept Drift Resilience in Unsupervised Network Anomaly Detection
 
-**Technical Research Note — NetSentinel `v0.8.0`**
+**Technical Research Note — NetSentinel `v0.8.0`–`v1.1.0`** *(For the full 2-column submission-ready LaTeX manuscript, see [`docs/paper/netsentinel_paper.tex`](paper/netsentinel_paper.tex).)*
 
 ## Abstract
 
@@ -207,13 +207,53 @@ All six variants train on identical $15\%$-poisoned multi-modal data (`300` clea
 
 ---
 
+### 4.6 Real-World UNSW-NB15 Validation (`v1.1.0`, $N = 5$ seeds, 175,341 Untouched Held-Out Test Flows)
+
+To validate our controlled 5D findings on real heterogeneous network telemetry without data leakage, [`benchmarks/real_dataset_eval.py`](../benchmarks/real_dataset_eval.py) evaluates the official UNSW-NB15 benchmark (`UNSW_NB15_training-set.csv`: `82,332` flows; `UNSW_NB15_testing-set.csv`: `175,341` flows) using 20 strictly numeric non-label flow features (`id`, `label`, and `attack_cat` excluded). Official training flows are partitioned into disjoint **Calibration Train** (`4,000` benign/seed) and **Operating-Point Validation** (`3,000` benign/seed) pools, while the entire `175,341`-flow official testing CSV remains **100% untouched** across Experiments R1–R3 (raw artifact: [`benchmarks/results/v110_unsw_nb15_results.json`](../benchmarks/results/v110_unsw_nb15_results.json)).
+
+#### Exp R1 — Real-World Poisoning Sweep ($\epsilon \in [0\%, 30\%]$)
+
+| Poison $\epsilon$ | Legacy `v0.4.0` Recall / ROC-AUC | Hardened IF `v0.5.0` Recall / FPR | `v0.8+` Ensemble ($\alpha=0.05$) Recall / FPR / ROC-AUC / PR-AUC | `v0.8+` Ensemble ($\alpha=0.10$) Recall / FPR / F1 |
+| :---: | :---: | :---: | :---: | :---: |
+| **0%** | `0.0663 ± 0.0370` / `0.7248` | `0.5150 ± 0.0773` / `0.1008 ± 0.0537` | `0.4510 ± 0.0042` / `0.0350 ± 0.0021` / `0.7461` / `0.8887` | `0.5676 ± 0.0100` / `0.0893` / `0.7053` |
+| **5%** | `0.0200 ± 0.0024` / `0.6882` | `0.5357 ± 0.0783` / `0.0995 ± 0.0402` | `0.4421 ± 0.0152` / `0.0336 ± 0.0025` / `0.7442` / `0.8885` | `0.5688 ± 0.0120` / `0.0855` / `0.7070` |
+| **10%** | `0.0186 ± 0.0014` / `0.6377` | `0.5064 ± 0.0528` / `0.0834 ± 0.0214` | `0.4384 ± 0.0232` / `0.0341 ± 0.0029` / `0.7401` / `0.8858` | `0.5578 ± 0.0040` / `0.0892` / `0.6974` |
+| **15%** | `0.0201 ± 0.0007` / `0.5990` | `0.3622 ± 0.0396` / `0.0740 ± 0.0043` | `0.3804 ± 0.0239` / `0.0364 ± 0.0038` / `0.7320` / `0.8791` | `0.5136 ± 0.0419` / `0.0915` / `0.6591` |
+| **20%** | `0.0192 ± 0.0011` / `0.5448` | `0.1034 ± 0.0870` / `0.0701 ± 0.0054` | **`0.3491 ± 0.0159`** / `0.0403 ± 0.0145` / `0.7312` / `0.8737` | **`0.4452 ± 0.0311`** / `0.0927` / `0.5976` |
+| **25%** | `0.0206 ± 0.0018` / `0.4799` | `0.0273 ± 0.0115` / `0.0239 ± 0.0193` | **`0.2650 ± 0.0832`** / `0.0514 ± 0.0108` / `0.7404` / `0.8471` | **`0.3910 ± 0.0243`** / `0.1127` / `0.5413` |
+| **30%** | `0.0203 ± 0.0009` / `0.4243` | `0.0212 ± 0.0025` / `0.0083 ± 0.0015` | `0.1753 ± 0.0641` / `0.0559 ± 0.0111` / `0.6973` / `0.8090` | `0.3441 ± 0.0339` / `0.1179` / `0.4911` |
+
+![UNSW-NB15 Real-World Poisoning Curve](figures/unsw_poisoning_curve.png)
+
+#### Exp R2 — Honest Per-Category Held-Out Recall (All 9 UNSW-NB15 Classes)
+
+| Category (`n_test`) | Clean `0%` Ens. ($\alpha=0.05$) | Clean `0%` Ens. ($\alpha=0.10$) | `15%` Legacy `v0.4.0` | `15%` Hardened IF `v0.5.0` | `15%` Ens. ($\alpha=0.05$) | `15%` Ens. ($\alpha=0.10$) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Generic` (`40,000`) | `0.9768 ± 0.0012` | `0.9852 ± 0.0002` | `0.0008 ± 0.0000` | `0.9264 ± 0.0578` | **`0.9449 ± 0.0257`** | `0.9780 ± 0.0060` |
+| `Backdoor` (`1,746`) | `0.3784 ± 0.0049` | `0.6746 ± 0.0200` | `0.0530 ± 0.0032` | `0.1359 ± 0.0875` | **`0.1559 ± 0.0583`** | `0.5283 ± 0.1437` |
+| `DoS` (`12,264`) | `0.3474 ± 0.0056` | `0.6420 ± 0.0241` | `0.0450 ± 0.0021` | `0.1259 ± 0.0803` | **`0.1415 ± 0.0542`** | `0.4982 ± 0.1328` |
+| `Analysis` (`2,000`) | `0.3075 ± 0.0034` | `0.5765 ± 0.0218` | `0.0302 ± 0.0009` | `0.0997 ± 0.0780` | **`0.1028 ± 0.0505`** | `0.4341 ± 0.1331` |
+| `Exploits` (`33,393`) | `0.1723 ± 0.0047` | `0.3292 ± 0.0129` | `0.0287 ± 0.0015` | `0.0668 ± 0.0335` | **`0.0792 ± 0.0213`** | `0.2530 ± 0.0621` |
+| `Fuzzers` (`18,184`) | `0.1429 ± 0.0118` | `0.2703 ± 0.0086` | `0.0313 ± 0.0015` | `0.0889 ± 0.0191` | **`0.1285 ± 0.0178`** | `0.2259 ± 0.0169` |
+| `Reconnaissance` (`10,491`) | `0.0806 ± 0.0013` | `0.1807 ± 0.0305` | `0.0123 ± 0.0007` | `0.0314 ± 0.0196` | **`0.0356 ± 0.0140`** | `0.1366 ± 0.0337` |
+| `Shellcode` (`1,133`) | `0.0122 ± 0.0040` | `0.2800 ± 0.0409` | `0.0000 ± 0.0000` | `0.0094 ± 0.0088` | **`0.0210 ± 0.0159`** | `0.2440 ± 0.0580` |
+| `Worms` (`130`) | `0.0385 ± 0.0000` | `0.0877 ± 0.0042` | `0.0000 ± 0.0000` | `0.0154 ± 0.0163` | **`0.0446 ± 0.0138`** | `0.0769 ± 0.0000` |
+
+![UNSW-NB15 Per-Category Recall at 15% Poisoning](figures/unsw_per_category_recall.png)
+
+#### Exp R3 (Real LOCO) & Exp R4 (Natural Cross-Split Benign Drift)
+- **Real Leave-One-Category-Out (Exp R3, $\alpha = 0.05$):** Validation-selected $w^* \approx 0.72 \pm 0.13$ yields `0.2839 ± 0.2879` macro unseen recall (`FPR = 0.0357 ± 0.0023`) vs. unsupervised $w = 0.5$ (`0.2730 ± 0.2821` recall, `FPR = 0.0350 ± 0.0019`) and uncalibrated Hardened IF (`0.3640 ± 0.2929` recall at noisy, budget-violating `FPR = 0.1008 ± 0.0485`).
+- **Natural Train $\to$ Test Benign Drift (Exp R4):** Comparing official training vs. testing benign flows yields `Max PSI = 0.2047 ± 0.0284`, `Max KS = 0.2318 ± 0.0113`, and `20.0%` severe trigger rate (`top shifted features: pkt_asym_ratio, dload, dinpkt, dpkts`). Because training benign flows exhibit slightly broader tails than test benign flows, pre-recalibration benign FPR sits at `0.0332 ± 0.0020`; recalibrating on a disjoint 50% subset of test-regime benign flows re-centers held-out benign FPR precisely onto the nominal budget (`0.0515 ± 0.0021`, recall `0.4463 -> 0.4006`).
+
+---
+
 ## 5. Limitations & Future Research Directions
 
 1. **High-Ratio Poisoning Breakdown ($\epsilon \ge 35\%$):** When unsupervised poisoning exceeds the $25\%$ MAD rejection cap and enters the $35\%$–$40\%$ range, unrejected poison corrupts both the internal holdout threshold and MAD scale estimates themselves. Future work should explore multivariate robust estimators (e.g., Minimum Covariance Determinant / Stahel-Donoho outlyingness) to mitigate univariate **MAD inlier implosion** on multi-modal benign traffic.
 2. **Adaptive Mimicry Ceiling ($\rho \ge 75\%$–$90\%$):** Blending attack bursts with benign-sized packets pushes malicious host profiles inside the convex hull of normal traffic. Overcoming high-ratio mimicry requires sequential/graph-level host context and payload-adjacent telemetry (e.g., TLS JA4/SNI, Suricata `eve.json` signatures, multi-stage kill-chain correlation) rather than $10\text{s}$ aggregate histograms alone.
 3. **Non-Convex Empirical FNR Surface & Attack Shift:** Grid optimization of $(w^*, \tau^*)$ over finite validation sets optimizes an empirical step-function surface that can slightly specialize toward validation attack geometries (as seen on LOAO `exfil_asymmetry`). Conformal risk control or regularized weight priors anchored at $w = 0.5$ are promising stabilization directions.
-4. **Synthetic vs. Enterprise Traffic Generalization:** Experiments 1–5 evaluate parameterized synthetic 5D workloads to control $\epsilon$, $\rho$, and regime shifts cleanly. While [`EVALUATION.md`](../EVALUATION.md) separately documents single- and cross-capture CIC-IDS2017 benchmarks, multi-week real enterprise telemetry exhibits diurnal seasonality that will require time-aware/periodic baseline conditioning.
-5. **Encrypted Payload Blindness:** NetSentinel intentionally avoids TLS MITM decryption; threats hidden inside normal-rate encrypted payloads with benign flow geometry remain outside the ML window detector's visibility.
+4. **Synthetic-to-Real Gap & High-Dimensional MAD Union Effect:** Experiments 1–5 evaluate parameterized synthetic 5D workloads to control $\epsilon$, $\rho$, and regime shifts cleanly, while Section 4.6 validates directly on the official 257,673-flow UNSW-NB15 benchmark. On 20D heterogeneous real flows, the univariate union $\max_{j \le 20}|z_{ij}| > 4.0$ saturates the $25\%$ MAD cap even at $\epsilon = 0\%$, and payload-driven classes (`Worms`, `Shellcode`, `Exploits`) remain weakly separable from single-flow L3/L4 features alone—confirming why NetSentinel combines ML with Suricata signatures, IOC intelligence, stateful trackers, and TLS JA3/JA4 inspection.
+5. **Encrypted Payload Visibility:** NetSentinel `v1.1.0` adds payload-free RFC 5246/8446 TLS `ClientHello` (JA3/JA4) fingerprinting (`netsentinel/tls_inspector.py`) to catch known implant fingerprints, deprecated TLS 1.0/1.1, and missing/IP-literal SNI without MITM decryption; compliant TLS 1.3 clients using standard browser stacks to fresh domains remain outside network-layer visibility.
 
 ---
 
@@ -222,14 +262,17 @@ All six variants train on identical $15\%$-poisoned multi-modal data (`300` clea
 Every metric, JSON record, and plot in this note can be regenerated from scratch without root privileges:
 
 ```bash
-# Regenerate all 5 experiments across 10 seeds (writes JSON + 3 PNG figures)
+# Regenerate all 5 controlled 5D experiments across 10 seeds (writes JSON + 3 PNG figures)
 ./venv/bin/python benchmarks/research_eval.py --seeds 10 --alpha 0.05
 
-# Verify unit, integration, adversarial, and drift tests (71 tests)
+# Regenerate real-world UNSW-NB15 experiments across 5 seeds (requires CSVs in data/real/)
+./venv/bin/python benchmarks/real_dataset_eval.py --seeds 5
+
+# Verify unit, integration, adversarial, drift, TLS, and real-eval tests (88 tests)
 ./venv/bin/pytest -v
 
 # Verify zero per-packet hot-path throughput/RAM regression
 ./venv/bin/python benchmarks/stress_test.py
 ```
 
-Saved raw results: [`benchmarks/results/v080_research_results.json`](../benchmarks/results/v080_research_results.json).
+Saved raw results: [`benchmarks/results/v080_research_results.json`](../benchmarks/results/v080_research_results.json), [`benchmarks/results/v100_soak_results.json`](../benchmarks/results/v100_soak_results.json), and [`benchmarks/results/v110_unsw_nb15_results.json`](../benchmarks/results/v110_unsw_nb15_results.json). Submission-ready LaTeX paper: [`docs/paper/netsentinel_paper.tex`](paper/netsentinel_paper.tex).
