@@ -14,3 +14,9 @@ data/real/*.pcap
 models/
 live_report.html
 live_stealth_graph.png
+native/*.dylib
+native/*.so
+native/*.o
+native/test_native_core
+native/test_native_core_asan
+native/*.dSYM/
